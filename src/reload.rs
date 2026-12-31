@@ -85,7 +85,6 @@ pub async fn run(
 fn apply(state: &AppState, text: &str) {
     match Config::parse(text) {
         Ok(config) => {
-            config.warn_unenforced();
             let ignored = state.reload(config);
             if !ignored.is_empty() {
                 warn!(sections = ?ignored, "changes to these sections need a restart");

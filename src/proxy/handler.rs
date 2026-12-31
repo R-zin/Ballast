@@ -25,12 +25,14 @@ pub async fn handle(
     client: SocketAddr,
     request: Request<Incoming>,
 ) -> Result<Response<TrackedBody>, Infallible> {
+    let pending = state.metrics.begin();
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let response = match forward(&state, client, request).await {
         Ok(response) => response,
         Err(error) => {
             let status = error.status();
+            state.metrics.error(error.reason());
             match &error {
                 ProxyError::Connect(_)
                 | ProxyError::Upstream(_)
@@ -43,6 +45,7 @@ pub async fn handle(
             error_response(&error)
         }
     };
+    pending.finish(response.status());
     Ok(response)
 }
 
@@ -83,6 +86,7 @@ async fn forward(
 
     let (parts, body) = request.into_parts();
     let (exchange, body) = Exchange::begin(
+        &state.metrics,
         Arc::clone(&upstream),
         target.admitted,
         body,

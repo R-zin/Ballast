@@ -316,18 +316,6 @@ impl Config {
         Ok(config)
     }
 
-    /// Logs settings that this version accepts but does not act on yet, so that nobody relies
-    /// on something that is not there.
-    pub fn warn_unenforced(&self) {
-        let mut settings = Vec::new();
-        if self.admin.is_some() {
-            settings.push("admin");
-        }
-        if !settings.is_empty() {
-            tracing::warn!(?settings, "not implemented yet, ignored");
-        }
-    }
-
     fn validate(&self) -> Result<(), ConfigError> {
         let limits = &self.limits;
         for (name, value) in [

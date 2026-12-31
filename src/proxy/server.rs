@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use super::handler::handle;
 use crate::config::Config;
+use crate::dashboard;
 use crate::health;
 use crate::middleware::rate_limit;
 use crate::shutdown_requested;
@@ -45,6 +46,7 @@ pub struct DrainReport {
 pub struct Server {
     listener: TcpListener,
     local_addr: SocketAddr,
+    admin: Option<(TcpListener, SocketAddr)>,
     state: Arc<AppState>,
     connections: Arc<Semaphore>,
     drain_timeout: Duration,
@@ -52,13 +54,22 @@ pub struct Server {
 }
 
 impl Server {
-    /// Binds the proxy listener.
+    /// Binds the proxy listener, and the admin listener if there is one.
     pub fn bind(config: Config) -> io::Result<Self> {
         let listener = listen(config.server.listen)?;
+        let admin = match &config.admin {
+            Some(admin) => {
+                let listener = listen(admin.listen)?;
+                let address = listener.local_addr()?;
+                Some((listener, address))
+            }
+            None => None,
+        };
         let permits = (config.limits.max_connections as usize).min(Semaphore::MAX_PERMITS);
         Ok(Self {
             local_addr: listener.local_addr()?,
             listener,
+            admin,
             connections: Arc::new(Semaphore::new(permits)),
             drain_timeout: config.server.drain_timeout,
             http: http_builder(&config),
@@ -71,6 +82,11 @@ impl Server {
         self.local_addr
     }
 
+    /// The admin listener's bound address.
+    pub fn admin_addr(&self) -> Option<SocketAddr> {
+        self.admin.as_ref().map(|(_, address)| *address)
+    }
+
     /// The shared state, for reloading and inspection while the server runs.
     pub fn state(&self) -> Arc<AppState> {
         Arc::clone(&self.state)
@@ -80,6 +96,7 @@ impl Server {
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> DrainReport {
         let Self {
             listener,
+            admin,
             state,
             connections,
             drain_timeout,
@@ -92,6 +109,11 @@ impl Server {
             Arc::clone(&state),
             shutdown.clone(),
         ));
+        // Not given the shutdown signal: metrics and dashboard stay up while the proxy drains.
+        let mut admin_task = JoinSet::new();
+        if let Some((listener, _)) = admin {
+            admin_task.spawn(dashboard::run(listener, Arc::clone(&state)));
+        }
         let graceful = GracefulShutdown::new();
         // Owns every connection task, so none can outlive the server. Its size is bounded by the
         // connection semaphore as long as finished tasks are reaped, which both selects do.
@@ -123,13 +145,15 @@ impl Server {
                 },
             };
 
+            state.metrics.accepted.increment();
+            let counted = state.metrics.connections.enter();
             let connection = graceful.watch(serve(&http, stream, client, Arc::clone(&state)));
             tasks.spawn(async move {
                 if let Err(error) = connection.await {
                     // Resets and timeouts are ordinary client behaviour, not proxy faults.
                     debug!(%client, error, "connection ended");
                 }
-                drop(permit);
+                drop((counted, permit));
             });
         }
 
@@ -150,12 +174,19 @@ impl Server {
                 warn!(%error, "background task failed");
             }
         }
+        admin_task.shutdown().await;
         DrainReport { aborted }
     }
 }
 
-/// `TcpListener::bind`, but with [`LISTEN_BACKLOG`].
+/// `TcpListener::bind`, but with [`LISTEN_BACKLOG`], and with the address in the error message:
+/// there are two listeners, and "address in use" alone does not say which one failed.
 fn listen(address: SocketAddr) -> io::Result<TcpListener> {
+    try_listen(address)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot listen on {address}: {e}")))
+}
+
+fn try_listen(address: SocketAddr) -> io::Result<TcpListener> {
     let socket = if address.is_ipv4() {
         TcpSocket::new_v4()?
     } else {

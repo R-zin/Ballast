@@ -16,6 +16,7 @@ use hyper_util::client::legacy::Error as ClientError;
 use tokio::time::error::Elapsed;
 
 use crate::error::ProxyError;
+use crate::metrics::Metrics;
 use crate::sync::{micros, millis};
 use crate::upstream::{Admitted, Upstream};
 
@@ -79,19 +80,23 @@ fn finished_now() -> u64 {
 
 /// One request/response exchange, from dispatch to response headers.
 #[derive(Debug)]
-pub struct Exchange {
+pub struct Exchange<'a> {
+    metrics: &'a Metrics,
     upstream: Arc<Upstream>,
     /// Taken when the outcome is reported. Dropping it instead is neutral for the circuit breaker.
     admitted: Option<Admitted>,
     upload: Arc<Upload>,
     /// What a failure costs the upstream's latency average.
     penalty: Duration,
+    /// When it was dispatched, in microseconds.
+    began: u64,
     settled: bool,
 }
 
-impl Exchange {
+impl<'a> Exchange<'a> {
     /// Starts an exchange and wraps its request body.
     pub fn begin(
+        metrics: &'a Metrics,
         upstream: Arc<Upstream>,
         admitted: Admitted,
         body: Incoming,
@@ -103,10 +108,12 @@ impl Exchange {
             UPSTREAMS_TURN // Connecting comes first.
         }));
         let exchange = Self {
+            metrics,
             upstream,
             admitted: Some(admitted),
             upload: Arc::clone(&upload),
             penalty,
+            began: micros(),
             settled: false,
         };
         let body = RequestBody {
@@ -132,6 +139,7 @@ impl Exchange {
                 if response.status().is_server_error() {
                     self.failed();
                 } else if let Some(admitted) = self.admitted.take() {
+                    self.count();
                     let latency = self.waited();
                     self.upstream.succeeded(admitted, latency, millis());
                 }
@@ -156,8 +164,21 @@ impl Exchange {
 
     fn failed(&mut self) {
         if let Some(admitted) = self.admitted.take() {
+            self.count();
             self.upstream.failed(admitted, self.penalty, millis());
         }
+    }
+
+    /// Adds this exchange to the latency histograms. Called for every outcome that is the
+    /// upstream's doing, and only for those, so that clients cannot distort the percentiles.
+    ///
+    /// Without a finished upload there is no better starting point than the dispatch: the upstream
+    /// refused the connection, or answered early.
+    fn count(&self) {
+        let since_dispatch = || Duration::from_micros(micros().saturating_sub(self.began));
+        let latency = self.waited().unwrap_or_else(since_dispatch);
+        self.metrics.latency.record(latency);
+        self.upstream.metrics.latency.record(latency);
     }
 
     /// How long the upstream alone has kept us waiting: time since the upload ended. `None` while
@@ -168,7 +189,7 @@ impl Exchange {
     }
 }
 
-impl Drop for Exchange {
+impl Drop for Exchange<'_> {
     /// Dropped unsettled: the client left before the response came. If clients give up sooner than
     /// `response_timeout`, this is the *only* evidence that an upstream has become slow. Without
     /// it, the upstream would keep its old, good score and go on receiving traffic.

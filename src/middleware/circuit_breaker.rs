@@ -31,6 +31,20 @@ pub enum CircuitState {
     HalfOpen,
 }
 
+impl CircuitState {
+    /// Every state.
+    pub const ALL: [Self; 3] = [Self::Closed, Self::Open, Self::HalfOpen];
+
+    /// The name used by metrics and the admin API.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+            Self::HalfOpen => "half_open",
+        }
+    }
+}
+
 /// The state machine. Its settings are passed in rather than stored, because a config reload can
 /// change them while the state lives on.
 #[derive(Debug, Default)]

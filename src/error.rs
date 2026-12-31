@@ -69,7 +69,75 @@ pub enum ProxyError {
     BadResponse,
 }
 
+/// A [`ProxyError`] without its details, for counting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)] // Named after the variants above.
+pub enum Reason {
+    Unsupported,
+    NoRoute,
+    ClientAborted,
+    ClientTimeout,
+    RateLimited,
+    Overloaded,
+    NoUpstream,
+    Connect,
+    Timeout,
+    Upstream,
+    BadResponse,
+}
+
+impl Reason {
+    /// Every variant, in declaration order.
+    pub const ALL: [Self; 11] = [
+        Self::Unsupported,
+        Self::NoRoute,
+        Self::ClientAborted,
+        Self::ClientTimeout,
+        Self::RateLimited,
+        Self::Overloaded,
+        Self::NoUpstream,
+        Self::Connect,
+        Self::Timeout,
+        Self::Upstream,
+        Self::BadResponse,
+    ];
+
+    /// The metric label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::NoRoute => "no_route",
+            Self::ClientAborted => "client_aborted",
+            Self::ClientTimeout => "client_timeout",
+            Self::RateLimited => "rate_limited",
+            Self::Overloaded => "overloaded",
+            Self::NoUpstream => "no_upstream",
+            Self::Connect => "connect_failed",
+            Self::Timeout => "upstream_timeout",
+            Self::Upstream => "upstream_failed",
+            Self::BadResponse => "bad_response",
+        }
+    }
+}
+
 impl ProxyError {
+    /// What to count it as.
+    pub fn reason(&self) -> Reason {
+        match self {
+            Self::Unsupported => Reason::Unsupported,
+            Self::NoRoute => Reason::NoRoute,
+            Self::ClientAborted => Reason::ClientAborted,
+            Self::ClientTimeout => Reason::ClientTimeout,
+            Self::RateLimited { .. } => Reason::RateLimited,
+            Self::Overloaded => Reason::Overloaded,
+            Self::NoUpstream { .. } => Reason::NoUpstream,
+            Self::Connect(_) => Reason::Connect,
+            Self::Timeout => Reason::Timeout,
+            Self::Upstream(_) => Reason::Upstream,
+            Self::BadResponse => Reason::BadResponse,
+        }
+    }
+
     /// The status sent to the client.
     pub fn status(&self) -> StatusCode {
         match self {

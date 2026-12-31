@@ -44,7 +44,7 @@ ballast/
 │   │   ├── rate_limit.rs       bounded, sharded token buckets                     [P3]
 │   │   └── circuit_breaker.rs  packed-word state machine                          [P3]
 │   ├── metrics/
-│   │   ├── mod.rs              counter registry                                   [P4]
+│   │   ├── mod.rs              counters, and the guard that counts each request   [P4]
 │   │   ├── histogram.rs        log-linear atomic histogram                        [P4]
 │   │   ├── prometheus.rs       text exposition                                    [P4]
 │   │   └── sampler.rs          1 Hz windowed RPS and percentiles                  [P4]
@@ -139,7 +139,8 @@ Two details carry most of the correctness:
                                               ├─ healthy:   AtomicBool   <- its probe task only
                                               └─ client:    hyper-util pooled Client
 
- shutdown:  watch::Sender<bool> ──► accept loop, reload, probes, sweeper, sampler, admin
+ shutdown:  watch::Sender<bool> ──► accept loop, reload, probes, sweeper
+            after the drain          ──► sampler, admin listener
 ```
 
 ### Why each primitive
@@ -154,7 +155,7 @@ Two details carry most of the correctness:
 | Health flag | `AtomicBool`; streak counters are plain locals | One writer (the probe task), so counters need no synchronization at all. | Shared counters. |
 | Rate-limit buckets | 64 × `std::sync::Mutex<HashMap>` | See below. | `DashMap`; `tokio::sync::Mutex`. |
 | Global limits | `tokio::sync::Semaphore` | Async wait for connections; `try_acquire` for requests. Permits are RAII. | Counter plus `Notify`. |
-| Metrics | `AtomicU64` arrays | Independent monotonic counts. | Channel to an aggregator: would need bounding, then dropping. |
+| Metrics | `AtomicU64` arrays, never reset | Independent monotonic counts. Readers take differences, so scrapes, samples and requests cannot disturb each other. | Channel to an aggregator: would need bounding, then dropping. |
 | Dashboard stats | `ArcSwap<Stats>` | One task computes; any number of dashboards read without touching the hot path. | Computing percentiles per HTTP poll. |
 
 **Rate limiter: sharded locks over `DashMap`.** `DashMap` is itself a sharded lock, but it has no
@@ -245,7 +246,39 @@ probes but keeps the verdicts. If every upstream is unhealthy, clients get 503.
 | `response_timeout_ms` | pool, or per route | from dispatch to response headers, including DNS and connect | 504 |
 | `header_read_timeout_ms` | server | receiving request headers; idle keep-alive | connection closed |
 
-## 6. Memory bounds
+## 6. Observability
+
+The admin listener serves three views of the same counters: `/metrics` (Prometheus, rendered from
+live values per scrape), `/api/stats` (JSON, recomputed once per second) and `/` (the dashboard,
+which polls the JSON). It has its own port, so no path of an upstream is ever shadowed.
+
+**What is counted.**
+
+- **Requests** by status class, exactly once each, when the response headers are ready. Counting
+  happens in a guard's `Drop`: when a client disconnects, hyper drops the request's future wherever
+  it is suspended, and code after an `.await` would never run. Such requests count as `aborted`.
+- **Proxy errors** by reason, for responses ballast generated itself. They tell an upstream's own
+  500 from a 502 caused by ballast failing to reach it.
+- **Latency** from the end of the request to the upstream's response headers, or to its failure.
+  Only outcomes that were the upstream's doing are included. A flood of instant 429s would otherwise
+  pull the median towards zero, and slow uploads would push it up. Timeouts are included, since
+  somebody did wait for them.
+
+**Histogram.** Log-linear with 16 buckets per power of two: percentiles are within about 3% from 1 µs
+to an hour, in 3.7 KiB. `/metrics` exports the powers of two from 128 µs to 33.6 s, because those are
+bucket bounds, so the exported counts are exact.
+
+**Rates and percentiles** compare the counters now with those of 10 s ago. `/metrics` has them as
+gauges and a summary for convenience. Across several instances, use the counters and the histogram
+with `rate()` and `histogram_quantile()` instead: percentiles cannot be averaged.
+
+**Labels come from the config only,** never from requests, so the number of series is fixed. Even
+the status code is reduced to its class.
+
+**The dashboard** is one HTML file compiled into the binary. A `Content-Security-Policy` forbids it
+to load anything from anywhere else.
+
+## 7. Memory bounds
 
 Everything that can grow with traffic has a cap and a defined behaviour at the cap.
 
@@ -259,7 +292,9 @@ Everything that can grow with traffic has a cap and a defined behaviour at the c
 | Request headers | same buffer (h1), 16 KiB list (h2) | connection or stream rejected |
 | Rate-limit entries | `max_tracked_clients` | shared overflow bucket (below) |
 | Idle upstream connections | `max_idle_connections` per upstream | closed |
-| Dashboard history | fixed-size ring | oldest overwritten |
+| Admin connections | 256 | wait in kernel backlog |
+| Dashboard history | 120 points | oldest dropped |
+| Percentile windows | 11 histogram copies, 40 KB per upstream | oldest dropped |
 | Metric series | labels come from config only, never from request data | cannot grow |
 
 **Estimate with the sample config.** A request holds up to 4 buffers (read and write, on each
@@ -286,7 +321,7 @@ The table itself is small: 65,536 clients at 32 bytes each, plus hash map slack,
 **TTL eviction loses nothing.** A bucket idle for longer than `burst / rate` has refilled, so it is
 identical to no bucket. Validation requires the TTL to be at least that long.
 
-## 7. Reload and shutdown
+## 8. Reload and shutdown
 
 **Reload.** `SIGHUP` or a content change triggers read → parse → validate → build → `store`. Any
 failure logs the reason and keeps the running config. A polled change is applied once two
@@ -301,9 +336,10 @@ logs a warning. Requests in progress finish on the upstream they started with.
 1. The accept loop exits and drops the listener, so new connections are refused.
 2. `GracefulShutdown` sends HTTP/2 `GOAWAY` and disables HTTP/1.1 keep-alive.
 3. In-flight requests get up to `drain_timeout_ms`.
-4. Whatever remains is aborted through the `JoinSet`, and the process exits.
+4. Whatever remains is aborted through the `JoinSet`.
+5. The admin listener goes last, so the drain can be watched to its end. Then the process exits.
 
-## 8. Checked before relying on it
+## 9. Checked before relying on it
 
 A throwaway spike against hyper 1.13.1 and hyper-util 0.1.23 confirmed:
 
@@ -316,7 +352,7 @@ A throwaway spike against hyper 1.13.1 and hyper-util 0.1.23 confirmed:
 | ... and released when the client disconnects | in-flight returned to 0 |
 | Graceful drain lets an in-flight h2c request finish | 200, complete body |
 
-## 9. Known limitations
+## 10. Known limitations
 
 - An idle HTTP/2 client that answers keep-alive pings keeps its connection slot indefinitely.
 - The client IP is the TCP peer. Behind another load balancer all traffic would share one bucket;
@@ -334,6 +370,12 @@ A throwaway spike against hyper 1.13.1 and hyper-util 0.1.23 confirmed:
 - HTTP/2 upstreams receive the upstream address as `:authority`; the original host is in
   `X-Forwarded-Host`. HTTP/1.1 upstreams receive the original `Host`.
 - `X-Forwarded-Proto` is always `http`, even if something in front of ballast terminated TLS.
+- An upstream that is not up yet when ballast starts fails its first probe and is out until
+  `healthy_threshold` probes have passed. Start upstreams first, or expect a few seconds of 503s.
+- Reported latency leaves out ballast's own overhead. The Phase 5 benchmarks measure from outside.
+- Requests are counted when headers are ready. A response that breaks off mid-body still counts under
+  its status.
+- The admin listener has no authentication or TLS.
 - Rate limits are per process. Several ballast instances each grant the full rate.
 - The breaker judges response headers. An upstream that sends `200` and then dies mid-body does not
   trip it.
