@@ -35,28 +35,25 @@ last column, run `RATE=5000 PEAK=5000 benches/run.sh`.
 ## Architecture
 
 ```mermaid
-flowchart LR
-    client([Clients]) -->|HTTP/1.1, h2c| accept
+flowchart TB
+    clients([Clients]) -->|HTTP/1.1 or h2c| admit
 
     subgraph ballast
-        accept[Accept<br/>connection cap] --> admit[Admit<br/>request cap, rate limit]
-        admit --> route[Route<br/>longest prefix]
-        route --> pick[Pick upstream<br/>EWMA, least connections,<br/>round robin]
-        pick --> forward[Stream<br/>bounded buffers, timeouts]
+        admit["<b>Admit</b><br/>connection cap, request cap, rate limit"]
+        admit --> route["<b>Route</b><br/>longest path prefix"]
+        route --> pick["<b>Pick an upstream</b><br/>EWMA, least connections or round robin"]
+        pick --> forward["<b>Stream both ways</b><br/>bounded buffers, timeouts"]
 
-        snapshot[(Routes and pools<br/>immutable snapshot)] -.-> route
-        state[(Per-upstream atomics<br/>latency, in flight,<br/>health, circuit)] -.-> pick
+        snapshot[("Routes and pools<br/>immutable snapshot")] -.-> route
+        reload["Config reload"] -.->|swaps pointer| snapshot
+        state[("Per-upstream atomics<br/>latency, in flight,<br/>health, circuit")] -.-> pick
         forward -.->|outcome, latency| state
-
-        reload[Config reload] -.->|swap pointer| snapshot
-        health[Health checks] -.-> state
-        state -.-> admin[Admin port<br/>dashboard, metrics]
+        health["Health checks"] -.-> state
+        state -.-> admin["<b>Admin port</b><br/>dashboard, metrics"]
     end
 
-    forward --> u1[Upstream 1]
-    forward --> u2[Upstream 2]
-    forward --> u3[Upstream 3]
-    operator([You, Prometheus]) --> admin
+    forward --> upstreams([Upstreams])
+    admin --> operator([You, Prometheus])
 ```
 
 Requests read their routes from an immutable snapshot, so a reload never blocks them and never

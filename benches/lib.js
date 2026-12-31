@@ -31,7 +31,9 @@ export function report(script, title, notes, rows, data, base) {
     const value = found ? found.values[statistic] : undefined;
     const key = `${metric}|${statistic}`;
     values[key] = value;
-    const limits = Object.entries((found && found.thresholds) || {}).filter(([rule]) => rule.startsWith(statistic));
+    const limits = Object.entries((found && found.thresholds) || {})
+      // Lower bounds like `count>0` only guard against an empty run. As a limit they would confuse.
+      .filter(([rule]) => rule.startsWith(statistic) && !rule.includes('>'));
     const failed = limits.some(([, result]) => !result.ok);
     const limit = limits.length ? limits.map(([rule]) => format(Number(rule.replace(/^[^<>=]*[<>=]+/, '')), unit)).join() : '';
     const cells = [label, format(value, unit)];
