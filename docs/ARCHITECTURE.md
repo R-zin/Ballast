@@ -17,6 +17,7 @@ ballast/
 ├── Cargo.toml                  dependencies, lint policy, profiles
 ├── ballast.toml                annotated sample config
 ├── clippy.toml                 lets tests (only) unwrap
+├── README.md                   what it is, results, how to run and profile it
 ├── docs/ARCHITECTURE.md
 ├── src/
 │   ├── main.rs                 CLI, runtime, signals                              [P1]
@@ -53,8 +54,8 @@ ballast/
 │       └── index.html          embedded with include_str!                         [P4]
 ├── tests/                      common/ (mock upstreams), proxy, shutdown, binary  [P1]
 │                               balancing [P2], resilience [P3], metrics [P4]
-├── examples/mock_upstream.rs   upstream with adjustable latency/failure           [P5]
-├── benches/                    baseline.js, spike_failover.js (k6)                [P5]
+├── examples/mock_upstream.rs   fake upstreams with switchable failures            [P5]
+├── benches/                    k6 scripts, their config, and run.sh to run them   [P5]
 └── .github/workflows/ci.yml    fmt, clippy, test, k6 regression gate              [P5]
 ```
 
@@ -166,7 +167,7 @@ dependency. The section is a hash lookup plus arithmetic and never crosses an `.
 
 **Not everything is lock-free.** The hyper-util connection pool guards its idle list with a
 `Mutex`. Each upstream gets its own `Client`, so that lock is contended only by requests to the same
-upstream. Phase 5 flamegraphs decide whether it matters.
+upstream. At 5,000 requests per second it took 0.2% of ballast's CPU time, so it stays.
 
 ### Memory ordering
 
@@ -300,8 +301,9 @@ Everything that can grow with traffic has a cap and a defined behaviour at the c
 **Estimate with the sample config.** A request holds up to 4 buffers (read and write, on each
 side): `4096 × 4 × 64 KiB = 1 GiB`. Connections that are still sending headers hold up to
 `10,000 × 64 KiB ≈ 625 MiB`. So a hostile worst case is about 1.6 GiB plus small per-task overhead,
-while idle connections cost closer to 8-16 KiB each. This is arithmetic, not a measurement: Phase 5
-checks it against observed RSS. hyper's HTTP/2 defaults (1 MiB server and 2 MiB client stream
+while idle connections cost far less. Measured over HTTP/1.1: 13.6 KiB for each of 5,000 silent
+connections, and 259 KiB for each of 1,000 clients that asked for 64 MiB and never read it, which is
+the 4 buffers plus the connection itself. hyper's HTTP/2 defaults (1 MiB server and 2 MiB client stream
 windows) would allow many times more, which is why ballast sets every one explicitly.
 
 **What small windows cost.** A stream can move at most one window per round trip, so 64 KiB caps a
@@ -372,7 +374,7 @@ A throwaway spike against hyper 1.13.1 and hyper-util 0.1.23 confirmed:
 - `X-Forwarded-Proto` is always `http`, even if something in front of ballast terminated TLS.
 - An upstream that is not up yet when ballast starts fails its first probe and is out until
   `healthy_threshold` probes have passed. Start upstreams first, or expect a few seconds of 503s.
-- Reported latency leaves out ballast's own overhead. The Phase 5 benchmarks measure from outside.
+- Reported latency leaves out ballast's own overhead. `benches/run.sh` measures it from outside.
 - Requests are counted when headers are ready. A response that breaks off mid-body still counts under
   its status.
 - The admin listener has no authentication or TLS.
