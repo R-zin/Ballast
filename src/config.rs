@@ -14,6 +14,7 @@ use hyper::http::uri::{Authority, PathAndQuery};
 use serde::{Deserialize, Deserializer};
 
 use crate::error::ConfigError;
+use crate::middleware::rate_limit::MIN_TRACKED_CLIENTS;
 
 /// The smallest HTTP/1 buffer hyper accepts; it panics below this.
 const MIN_BUFFER_BYTES: u32 = 8 * 1024;
@@ -98,7 +99,7 @@ pub struct LimitsConfig {
 }
 
 /// `[rate_limit]`
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
     /// Master switch.
@@ -202,7 +203,7 @@ pub struct HealthCheckConfig {
 }
 
 /// `[pools.circuit_breaker]`
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CircuitBreakerConfig {
     /// Consecutive failures that open the circuit.
@@ -315,18 +316,12 @@ impl Config {
         Ok(config)
     }
 
-    /// Logs settings that this version accepts but does not act on yet, so that nobody believes
-    /// they are protected by a rate limit that is not there.
+    /// Logs settings that this version accepts but does not act on yet, so that nobody relies
+    /// on something that is not there.
     pub fn warn_unenforced(&self) {
         let mut settings = Vec::new();
         if self.admin.is_some() {
             settings.push("admin");
-        }
-        if self.rate_limit.as_ref().is_some_and(|r| r.enabled) {
-            settings.push("rate_limit");
-        }
-        if self.pools.iter().any(|p| p.circuit_breaker.is_some()) {
-            settings.push("circuit_breaker");
         }
         if !settings.is_empty() {
             tracing::warn!(?settings, "not implemented yet, ignored");
@@ -363,6 +358,9 @@ impl Config {
         )?;
 
         if let Some(rl) = &self.rate_limit {
+            ensure(rl.max_tracked_clients.get() >= MIN_TRACKED_CLIENTS, || {
+                format!("rate_limit.max_tracked_clients must be at least {MIN_TRACKED_CLIENTS}")
+            })?;
             // A bucket that has been idle this long is full again, so dropping it loses nothing.
             // A shorter TTL would hand clients a fresh burst early.
             let refill = Duration::from_secs_f64(
@@ -443,6 +441,10 @@ impl PoolConfig {
             )?;
         }
         if let Some(breaker) = &self.circuit_breaker {
+            ensure(
+                breaker.half_open_probes.get() <= u32::from(u16::MAX),
+                || format!("pool {name:?} circuit_breaker.half_open_probes must be at most 65535"),
+            )?;
             positive(
                 &format!("pool {name:?} circuit_breaker.open_ms"),
                 breaker.open,
@@ -539,9 +541,16 @@ mod tests {
             (
                 format!(
                     "{MINIMAL}\n[rate_limit]\nenabled = true\nrequests_per_second = 1\nburst = 10\n\
-                     max_tracked_clients = 10\nidle_ttl_ms = 5000"
+                     max_tracked_clients = 1024\nidle_ttl_ms = 5000"
                 ),
                 "10000 ms",
+            ),
+            (
+                format!(
+                    "{MINIMAL}\n[rate_limit]\nenabled = true\nrequests_per_second = 1\nburst = 1\n\
+                     max_tracked_clients = 10\nidle_ttl_ms = 5000"
+                ),
+                "at least 1024",
             ),
         ];
         for (text, expected) in cases {

@@ -13,9 +13,21 @@ pub fn micros() -> u64 {
 }
 
 /// The same clock in wrapping milliseconds, small enough to share an atomic word with a value.
-/// It wraps every 49.7 days, so compare readings only by `wrapping_sub`.
+/// It wraps every 49.7 days, so compare readings only with [`millis_between`].
 pub fn millis() -> u32 {
     (micros() / 1_000) as u32
+}
+
+/// Milliseconds from `then` to `now` on the wrapping clock.
+///
+/// `then` can be slightly *later* than `now`: a thread reads the clock, is descheduled, and
+/// meanwhile another stores a newer reading. Up to a minute of that counts as zero. The window is
+/// kept small on purpose. Splitting the range evenly into past and future, as signed arithmetic
+/// does, would make anything idle for 25 to 50 days look as if it had been updated just now.
+pub fn millis_between(then: u32, now: u32) -> u32 {
+    const SKEW: u32 = 60_000;
+    let age = now.wrapping_sub(then);
+    if age > u32::MAX - SKEW { 0 } else { age }
 }
 
 /// Gives a value its own cache line.
@@ -81,6 +93,15 @@ mod tests {
         assert_eq!(count.get(), 1);
         drop(b);
         assert_eq!(count.get(), 0);
+    }
+
+    #[test]
+    fn clock_differences_handle_wraparound_skew_and_long_idling() {
+        const DAY: u32 = 24 * 60 * 60 * 1_000;
+        assert_eq!(millis_between(10, 25), 15);
+        assert_eq!(millis_between(u32::MAX - 4, 5), 10);
+        assert_eq!(millis_between(25, 10), 0);
+        assert_eq!(millis_between(0, 40 * DAY), 40 * DAY);
     }
 
     #[test]

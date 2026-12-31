@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 use super::handler::handle;
 use crate::config::Config;
 use crate::health;
+use crate::middleware::rate_limit;
 use crate::shutdown_requested;
 use crate::state::AppState;
 
@@ -85,7 +86,12 @@ impl Server {
             http,
             ..
         } = self;
-        let probes = tokio::spawn(health::supervise(Arc::clone(&state), shutdown.clone()));
+        let mut background = JoinSet::new();
+        background.spawn(health::supervise(Arc::clone(&state), shutdown.clone()));
+        background.spawn(rate_limit::sweep_forever(
+            Arc::clone(&state),
+            shutdown.clone(),
+        ));
         let graceful = GracefulShutdown::new();
         // Owns every connection task, so none can outlive the server. Its size is bounded by the
         // connection semaphore as long as finished tasks are reaped, which both selects do.
@@ -139,8 +145,10 @@ impl Server {
         let aborted = tasks.len();
         // Aborting drops each connection with its bodies, which releases all guards.
         tasks.shutdown().await;
-        if let Err(error) = probes.await {
-            warn!(%error, "health check task failed");
+        while let Some(ended) = background.join_next().await {
+            if let Err(error) = ended {
+                warn!(%error, "background task failed");
+            }
         }
         DrainReport { aborted }
     }

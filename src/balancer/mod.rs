@@ -49,12 +49,12 @@ impl Balancer {
         }
     }
 
-    /// Chooses a healthy upstream, or `None` if there is none. `now` is [`crate::sync::millis`].
+    /// Chooses among the upstreams that accept traffic, or `None` if there is none. `now` is [`crate::sync::millis`].
     ///
     /// Allocation-free: pools are small, so scanning twice beats collecting a `Vec`.
     pub fn pick<'a>(&self, upstreams: &'a [Arc<Upstream>], now: u32) -> Option<&'a Arc<Upstream>> {
         let ticket = self.cursor.fetch_add(1, Ordering::Relaxed);
-        let healthy = upstreams.iter().filter(|u| u.health.accepts_traffic());
+        let healthy = upstreams.iter().filter(|u| u.accepts_traffic());
         match self.kind {
             BalancerKind::RoundRobin => nth_wrapping(healthy, ticket),
             BalancerKind::LeastConnections => {

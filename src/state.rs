@@ -1,5 +1,6 @@
 //! Process-wide shared state and the immutable routing snapshot inside it.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,10 +8,11 @@ use arc_swap::ArcSwap;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::balancer::Balancer;
-use crate::config::{Config, HealthCheckConfig};
+use crate::config::{Config, HealthCheckConfig, RateLimitConfig};
 use crate::error::ProxyError;
-use crate::sync::millis;
-use crate::upstream::Upstream;
+use crate::middleware::rate_limit::RateLimiter;
+use crate::sync::{micros, millis};
+use crate::upstream::{Admitted, Upstream};
 
 /// State shared by every task, behind one `Arc`.
 #[derive(Debug)]
@@ -18,6 +20,8 @@ pub struct AppState {
     snapshot: ArcSwap<Snapshot>,
     /// Admission control. Sized once at startup.
     pub admission: Arc<Semaphore>,
+    /// Token buckets. Outlives reloads, so an edited config does not refill everyone's bucket.
+    pub limiter: RateLimiter,
     /// Signalled after each reload. Has one consumer, the health check supervisor.
     pub reloaded: Notify,
 }
@@ -51,6 +55,8 @@ struct Pool {
 pub struct Target {
     /// The chosen upstream.
     pub upstream: Arc<Upstream>,
+    /// Its circuit breaker's consent, waiting for the outcome.
+    pub admitted: Admitted,
     /// Deadline for its response headers.
     pub response_timeout: Duration,
 }
@@ -61,6 +67,7 @@ impl AppState {
         let permits = config.limits.max_in_flight_requests as usize;
         Self {
             admission: Arc::new(Semaphore::new(permits.min(Semaphore::MAX_PERMITS))),
+            limiter: RateLimiter::default(),
             reloaded: Notify::new(),
             snapshot: ArcSwap::from_pointee(Snapshot::build(config, None)),
         }
@@ -77,15 +84,29 @@ impl AppState {
             .iter()
             .find(|r| prefix_matches(&r.prefix, path))
             .ok_or(ProxyError::NoRoute)?;
-        let pool = &route.pool;
-        let upstream = pool
-            .balancer
-            .pick(&pool.upstreams, millis())
-            .ok_or(ProxyError::NoUpstream)?;
+        let (upstream, admitted) = route.pool.select(millis())?;
         Ok(Target {
             upstream: Arc::clone(upstream),
+            admitted,
             response_timeout: route.response_timeout,
         })
+    }
+
+    /// Charges a request to a client's rate limit.
+    pub fn check_rate(&self, client: IpAddr) -> Result<(), ProxyError> {
+        match self.rate_limit() {
+            Some(config) => self
+                .limiter
+                .check(client, micros(), &config)
+                .map_err(|retry_after| ProxyError::RateLimited { retry_after }),
+            None => Ok(()),
+        }
+    }
+
+    /// The current rate limit, unless it is absent or disabled.
+    pub fn rate_limit(&self) -> Option<RateLimitConfig> {
+        let snapshot = self.snapshot.load();
+        snapshot.config.rate_limit.filter(|c| c.enabled)
     }
 
     /// Every upstream with its pool's name and health check.
@@ -136,6 +157,34 @@ impl AppState {
             .store(Arc::new(Snapshot::build(config, Some(&old))));
         self.reloaded.notify_one();
         ignored
+    }
+}
+
+impl Pool {
+    fn select(&self, now: u32) -> Result<(&Arc<Upstream>, Admitted), ProxyError> {
+        // Circuits due for a probe go first, past the balancer. Its scores remember the failures
+        // that opened the circuit, so EWMA would not pick such an upstream until long after it has
+        // recovered. The detour is limited to `half_open_probes` requests at a time.
+        for upstream in &self.upstreams {
+            if let Some(admitted) = upstream.admit_probe(now) {
+                return Ok((upstream, admitted));
+            }
+        }
+        // `admit` fails only if the circuit opened after `pick` looked at it, and then `pick` will
+        // not return it again, so one attempt per upstream suffices.
+        for _ in &self.upstreams {
+            let Some(upstream) = self.balancer.pick(&self.upstreams, now) else {
+                break;
+            };
+            if let Some(admitted) = upstream.admit() {
+                return Ok((upstream, admitted));
+            }
+        }
+        // Failing health checks give no hint about when to come back; open circuits do.
+        let retry_after = self.upstreams.iter().filter_map(|u| u.retry_in(now)).min();
+        Err(ProxyError::NoUpstream {
+            retry_after: retry_after.unwrap_or_default(),
+        })
     }
 }
 

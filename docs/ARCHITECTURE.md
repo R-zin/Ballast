@@ -83,12 +83,12 @@ closed, and all three share one rotation helper, so a trait would add indirectio
    (b) admission       Semaphore(max_in_flight)        ── full ─────► 503 (shed, no queue)
                 │         .try_acquire()
    (c) route           ArcSwap<Snapshot>.load()        ── no match ─► 404
-                │         clones Arc<Upstream>s out; guard is dropped before any .await
-   (d) pick upstream   eligible = healthy              ── none ─────► 503 + Retry-After
-                │                 && breaker admits
-                │         rr | least_conn | ewma
-   (e) take guards     InFlightGuard: fetch_add(1)
-                │      BreakerPermit: CAS (only does work when half-open)
+                │         clones the Arc<Upstream> out; guard is dropped before any .await
+   (d) pick upstream   first any circuit due a probe,  ── none ─────► 503 + Retry-After
+                │         else rr | least_conn | ewma over
+                │         healthy && circuit closed
+   (e) take guards     circuit Permit: a load; a CAS only when half-open
+                │      InFlightGuard: fetch_add(1)
    (f) forward         timeout(response_timeout, client.request(..))
                 │                                      ── connect ──► 502 ┐ counted as
                 │                                      ── timeout ──► 504 ┘ breaker failures
@@ -150,7 +150,7 @@ Two details carry most of the correctness:
 | Round-robin cursor | `AtomicUsize::fetch_add` | One instruction, no retry loop. Wrapping at `usize::MAX` skews one pick. | `Mutex<usize>`; CAS loop. |
 | In-flight count | `AtomicUsize` + RAII guard | Exact under cancellation, because `Drop` is the only decrement. | Manual decrement: leaks on early return or disconnect. |
 | EWMA latency | `AtomicU64` = `f32` latency, `u32` ms timestamp | Value and timestamp must change together. One word plus a CAS loop gives that with no torn reads. | Two atomics (tearable); `Mutex` (would be fine, but read by every pick). |
-| Circuit breaker | `AtomicU64` = 2-bit state, 14-bit epoch, 16-bit counts, `u32` ms timestamp | A transition is one CAS, so exactly one thread trips or closes it. The epoch discards results of requests that began before the last transition. | Separate atomics: "Open" could be visible before its timestamp. |
+| Circuit breaker | `AtomicU64` = 2-bit state, 30-bit epoch, 32 bits owned by the state (failure count, opening time, or probe counts) | A transition is one CAS, so exactly one thread trips or closes it. The epoch discards results of requests that began before the last transition. | Separate atomics: "Open" could be visible before its timestamp. |
 | Health flag | `AtomicBool`; streak counters are plain locals | One writer (the probe task), so counters need no synchronization at all. | Shared counters. |
 | Rate-limit buckets | 64 × `std::sync::Mutex<HashMap>` | See below. | `DashMap`; `tokio::sync::Mutex`. |
 | Global limits | `tokio::sync::Semaphore` | Async wait for connections; `try_acquire` for requests. Permits are RAII. | Counter plus `Notify`. |
@@ -224,9 +224,26 @@ server's ability to accept. Any 2xx passes. Upstreams start as `Unknown`, which 
 first probe runs at once and decides alone, and later changes need a streak. A reload restarts the
 probes but keeps the verdicts. If every upstream is unhealthy, clients get 503.
 
-Reserved for Phase 3:
+### Circuit breaking
 
-- **A client disconnect is neutral** to the breaker, and returns any half-open probe permit it held.
+- **Trips on consecutive failures**, as defined in the table above. Any success resets the count.
+- **Neutral outcomes stay neutral.** Slow or aborted uploads and clients that hang up neither trip
+  nor reset anything. A half-open probe that ends this way gives its slot back.
+- **Probes bypass the balancer.** Scores remember the failures that opened the circuit: EWMA would
+  avoid the upstream for about a minute after a 10 s outage. Requests go to a circuit that is due
+  for probing first, at most `half_open_probes` at a time.
+- **Closing a circuit clears the latency average**, for the same reason.
+- **There is always room for one probe** when none is running. Otherwise lowering
+  `half_open_probes` by reload could leave a half-open circuit that nothing moves on.
+- **`Retry-After`** on the resulting 503 is the time until the first circuit admits a probe.
+
+### Timeouts
+
+| Setting | Scope | Covers | Result |
+|---|---|---|---|
+| `connect_timeout_ms` | pool | TCP connect, shared among the addresses a name resolves to | 502 |
+| `response_timeout_ms` | pool, or per route | from dispatch to response headers, including DNS and connect | 504 |
+| `header_read_timeout_ms` | server | receiving request headers; idle keep-alive | connection closed |
 
 ## 6. Memory bounds
 
@@ -264,6 +281,8 @@ flush the table to reset their own bucket; admitting untracked clients freely wo
 limiter exactly when it is needed. The cost: during such a flood, new legitimate clients share the
 attacker's allowance.
 
+The table itself is small: 65,536 clients at 32 bytes each, plus hash map slack, is about 4 MiB.
+
 **TTL eviction loses nothing.** A bucket idle for longer than `burst / rate` has refilled, so it is
 identical to no bucket. Validation requires the TTL to be at least that long.
 
@@ -274,7 +293,7 @@ failure logs the reason and keeps the running config. A polled change is applied
 consecutive polls agree, because a half-written file can be valid TOML that merely lacks its last
 routes. Polling the file, rather than using inotify,
 avoids a dependency and handles editors and Kubernetes, which replace files instead of writing them.
-`[server]`, `[admin]`, `[reload]`, `[limits]`, and the rate-limit table size are fixed at startup; changing them
+`[server]`, `[admin]`, `[reload]` and `[limits]` are fixed at startup; changing them
 logs a warning. Requests in progress finish on the upstream they started with.
 
 **Shutdown.** On `SIGINT`/`SIGTERM`:
@@ -306,11 +325,15 @@ A throwaway spike against hyper 1.13.1 and hyper-util 0.1.23 confirmed:
   stalled body, only headers.
 - The response timeout runs until upstream *headers*, which usually follow the whole request body.
   Slow uploads need a route with a longer timeout, or they end in 408.
-- `least_connections` and `round_robin` do not react to an upstream that fails quickly while its
-  health check passes; fast failures even keep its in-flight count low. Circuit breaking (Phase 3)
-  covers this.
+- Without a `circuit_breaker`, `least_connections` and `round_robin` do not react to an upstream
+  that fails quickly while its health check passes; fast failures even keep its in-flight count low.
+- The breaker cannot tell a broken server from a request that breaks a server. If some request
+  reliably gets a 5xx, a client that keeps sending it can open the circuits of the whole pool when
+  there is little other traffic. Give such endpoints a pool of their own.
+- A DNS name counts as one upstream, however many addresses it resolves to.
 - HTTP/2 upstreams receive the upstream address as `:authority`; the original host is in
   `X-Forwarded-Host`. HTTP/1.1 upstreams receive the original `Host`.
 - `X-Forwarded-Proto` is always `http`, even if something in front of ballast terminated TLS.
+- Rate limits are per process. Several ballast instances each grant the full rate.
 - The breaker judges response headers. An upstream that sends `200` and then dies mid-body does not
   trip it.
