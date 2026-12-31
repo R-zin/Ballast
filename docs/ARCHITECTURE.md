@@ -1,0 +1,265 @@
+# ballast architecture
+
+This is the design the code is built against. Each phase updates it when reality disagrees.
+
+## 1. Scope
+
+ballast accepts HTTP/1.1 and cleartext HTTP/2 (prior knowledge, "h2c") on one port, picks an
+upstream adaptively, and streams the exchange through without buffering whole bodies.
+
+Deliberately out of scope: TLS termination, WebSocket/`CONNECT` upgrades, caching, and automatic
+retries of failed requests. Browsers only speak HTTP/2 over TLS, so they will use HTTP/1.1 here.
+
+## 2. Repository layout
+
+```text
+ballast/
+├── Cargo.toml                  dependencies, lint policy, profiles
+├── ballast.toml                annotated sample config
+├── clippy.toml                 lets tests (only) unwrap
+├── docs/ARCHITECTURE.md
+├── src/
+│   ├── main.rs                 CLI, runtime, signals                              [P1]
+│   ├── lib.rs                  module tree; lets tests run the proxy in-process
+│   ├── config.rs               schema, validation, SIGHUP + file-poll reload      [P1]
+│   ├── error.rs                ProxyError -> status code, ConfigError             [P1]
+│   ├── state.rs                Snapshot (routes + pools), rebuild on reload       [P1]
+│   ├── upstream.rs             Upstream: address, client, live atomics            [P1-3]
+│   ├── sync.rs                 CachePadded, InFlightGuard, 32-bit ms clock        [P1-2]
+│   ├── health.rs               probe tasks and their supervisor                   [P2]
+│   ├── proxy/
+│   │   ├── mod.rs
+│   │   ├── server.rs           accept loop, connection cap, drain                 [P1]
+│   │   ├── handler.rs          the request pipeline in section 3                  [P1]
+│   │   ├── headers.rs          hop-by-hop stripping, X-Forwarded-*                [P1]
+│   │   └── body.rs             TrackedBody: carries RAII guards to end of body    [P1]
+│   ├── balancer/
+│   │   ├── mod.rs              Balancer enum, eligibility filter                  [P1]
+│   │   ├── round_robin.rs                                                         [P1]
+│   │   ├── least_conn.rs                                                          [P2]
+│   │   └── ewma.rs                                                                [P2]
+│   ├── middleware/
+│   │   ├── mod.rs
+│   │   ├── rate_limit.rs       bounded, sharded token buckets                     [P3]
+│   │   └── circuit_breaker.rs  packed-word state machine                          [P3]
+│   ├── metrics/
+│   │   ├── mod.rs              counter registry                                   [P4]
+│   │   ├── histogram.rs        log-linear atomic histogram                        [P4]
+│   │   ├── prometheus.rs       text exposition                                    [P4]
+│   │   └── sampler.rs          1 Hz windowed RPS and percentiles                  [P4]
+│   └── dashboard/
+│       ├── mod.rs              admin listener and routes                          [P4]
+│       └── index.html          embedded with include_str!                         [P4]
+├── tests/                      common/ (mock upstreams), proxy, reload, shutdown  [P1]
+│                               health + balancing [P2], resilience [P3], metrics [P4]
+├── examples/mock_upstream.rs   upstream with adjustable latency/failure           [P5]
+├── benches/                    baseline.js, spike_failover.js (k6)                [P5]
+└── .github/workflows/ci.yml    fmt, clippy, test, k6 regression gate              [P5]
+```
+
+`balancer` is an enum rather than `Box<dyn Balancer>`: the set is closed, and a `match` avoids both
+the allocation and the virtual call.
+
+## 3. Request lifecycle
+
+```text
+ client
+   │  TCP
+   ▼
+┌─ accept loop (1 task) ─────────────────────────────────────────────────────────┐
+│ 1. Semaphore(max_connections).acquire().await   <- BEFORE accept(), so excess  │
+│ 2. listener.accept()                               clients wait in the kernel  │
+│ 3. JoinSet::spawn(connection task)                 backlog and cost us no heap │
+└───────────────┬────────────────────────────────────────────────────────────────┘
+                ▼
+┌─ connection task (1 per socket) ───────────────────────────────────────────────┐
+│ hyper-util auto::Builder: sniffs h1 vs h2, enforces header_read_timeout,       │
+│ buffer caps, stream cap. HTTP/2 multiplexes many requests in here.             │
+└───────────────┬────────────────────────────────────────────────────────────────┘
+                ▼  per request
+   (a) rate limit      sharded Mutex<HashMap>          ── empty ────► 429 + Retry-After
+                │
+   (b) admission       Semaphore(max_in_flight)        ── full ─────► 503 (shed, no queue)
+                │         .try_acquire()
+   (c) route           ArcSwap<Snapshot>.load()        ── no match ─► 404
+                │         clones Arc<Upstream>s out; guard is dropped before any .await
+   (d) pick upstream   eligible = healthy              ── none ─────► 503 + Retry-After
+                │                 && breaker admits
+                │         rr | least_conn | ewma
+   (e) take guards     InFlightGuard: fetch_add(1)
+                │      BreakerPermit: CAS (only does work when half-open)
+   (f) forward         timeout(response_timeout, client.request(..))
+                │                                      ── connect ──► 502 ┐ counted as
+                │                                      ── timeout ──► 504 ┘ breaker failures
+   (g) record          breaker outcome, EWMA sample, status, latency histogram
+                │
+   (h) stream body     TrackedBody { inner, guards }
+                │         chunk by chunk; upstream is read only as fast as client drains
+                ▼
+   end of body, error, or client disconnect ─► guards drop ─► counters released once
+```
+
+Two details carry most of the correctness:
+
+- **Guards travel with the response body.** Releasing the in-flight count when headers arrive would
+  make an upstream streaming 64 MiB look idle to the balancer. Moving the guard into the body also
+  makes cancellation correct for free: hyper drops the body, `Drop` runs, the count goes down.
+- **(a) comes before (b).** Otherwise one abusive client could hold admission slots that belong to
+  everyone, only to be told 429.
+
+## 4. Shared state
+
+```text
+                         Arc<AppState>   (one per process, cloned into every task)
+                                │
+   ┌──────────────┬─────────────┼────────────────────┬─────────────────────┐
+   ▼              ▼             ▼                    ▼                     ▼
+ Semaphore     Semaphore   ArcSwap<Snapshot>    RateLimiter            Metrics
+ connections   in-flight        │               Box<[Mutex<Shard>]>    [AtomicU64] counters
+                                │                 HashMap<IpKey,        + histograms
+                                │                   Bucket>  bounded        │ read at 1 Hz
+      writer: reload task ──────┤                      ▲                    ▼
+      (store whole new value)   │                      │               sampler task (sole writer)
+                                ▼                 sweeper task              │
+                    Snapshot (immutable)          (TTL eviction)            ▼
+                    ├─ routes: Vec<Route>                              ArcSwap<Stats>
+                    └─ pools:  Vec<Arc<Pool>>                          read by admin listener
+                               ├─ cursor: AtomicUsize      (round-robin)
+                               └─ upstreams: Vec<Arc<Upstream>>
+                                              │
+        Arc<Upstream> is REUSED across reloads when pool and address are unchanged,
+        so in-flight counts, latency history, and breaker state survive a config edit.
+                                              │
+                                              ├─ in_flight: CachePadded<AtomicUsize>
+                                              ├─ ewma:      CachePadded<AtomicU64>   packed
+                                              ├─ breaker:   AtomicU64                packed
+                                              ├─ healthy:   AtomicBool   <- its probe task only
+                                              └─ client:    hyper-util pooled Client
+
+ shutdown:  watch::Sender<bool> ──► accept loop, reload, probes, sweeper, sampler, admin
+```
+
+### Why each primitive
+
+| State | Primitive | Why this one | Rejected |
+|---|---|---|---|
+| Config, routes, pools | `ArcSwap<Snapshot>` | Read on every request, written a few times a day. Readers never block, and always see one consistent config. | `RwLock`: every read writes the lock's cache line, so it stops scaling with cores. |
+| Round-robin cursor | `AtomicUsize::fetch_add` | One instruction, no retry loop. Wrapping at `usize::MAX` skews one pick. | `Mutex<usize>`; CAS loop. |
+| In-flight count | `AtomicUsize` + RAII guard | Exact under cancellation, because `Drop` is the only decrement. | Manual decrement: leaks on early return or disconnect. |
+| EWMA latency | `AtomicU64` = `f32` latency, `u32` ms timestamp | Value and timestamp must change together. One word plus a CAS loop gives that with no torn reads. | Two atomics (tearable); `Mutex` (would be fine, but read by every pick). |
+| Circuit breaker | `AtomicU64` = 2-bit state, 14-bit epoch, 16-bit counts, `u32` ms timestamp | A transition is one CAS, so exactly one thread trips or closes it. The epoch discards results of requests that began before the last transition. | Separate atomics: "Open" could be visible before its timestamp. |
+| Health flag | `AtomicBool`; streak counters are plain locals | One writer (the probe task), so counters need no synchronization at all. | Shared counters. |
+| Rate-limit buckets | 64 × `std::sync::Mutex<HashMap>` | See below. | `DashMap`; `tokio::sync::Mutex`. |
+| Global limits | `tokio::sync::Semaphore` | Async wait for connections; `try_acquire` for requests. Permits are RAII. | Counter plus `Notify`. |
+| Metrics | `AtomicU64` arrays | Independent monotonic counts. | Channel to an aggregator: would need bounding, then dropping. |
+| Dashboard stats | `ArcSwap<Stats>` | One task computes; any number of dashboards read without touching the hot path. | Computing percentiles per HTTP poll. |
+
+**Rate limiter: sharded locks over `DashMap`.** `DashMap` is itself a sharded lock, but it has no
+capacity bound, and checking `len()` before insert both locks every shard and races. Owning the
+shards lets each enforce its own cap in the critical section it already holds, and saves a
+dependency. The section is a hash lookup plus arithmetic and never crosses an `.await`, so a
+`std` mutex is right. 64 shards keep collisions rare at realistic core counts.
+
+**Not everything is lock-free.** The hyper-util connection pool guards its idle list with a
+`Mutex`. Each upstream gets its own `Client`, so that lock is contended only by requests to the same
+upstream. Phase 5 flamegraphs decide whether it matters.
+
+### Memory ordering
+
+Counters, the cursor, the EWMA word, and the health flag use `Relaxed`: each is self-contained and
+nobody reads other memory on the strength of its value. That includes the breaker, because packing
+puts everything it protects *inside* the atomic word. Publishing pointers to newly built data does
+need release/acquire, and `ArcSwap` does that internally.
+
+`CachePadded` is a 10-line `#[repr(align(128))]` newtype. It stops one upstream's counter updates
+from invalidating the cache line that holds its neighbour's.
+
+### Accepted races
+
+- **Pick, then increment, is not atomic.** Concurrent requests can choose the same "least loaded"
+  upstream. The error is at most about one request per worker thread and self-corrects on the next
+  pick. Making it atomic would serialize every request.
+- **Metrics scrapes are not a consistent cut.** Counters may differ by requests that finished during
+  the scrape. Histogram `_count` is summed from the buckets, so each histogram agrees with itself.
+
+## 5. Balancing rules (Phases 2-3)
+
+- **EWMA score** = `latency × (in_flight + 1)`, lowest wins, with weight `1 - e^(-Δt/τ)` so that
+  smoothing depends on elapsed time and not on request rate.
+- **Latency means time to response headers**, so large downloads do not look like slow servers.
+- **Decay applies on read too.** Otherwise an upstream that was once slow gets no traffic, hence no
+  new samples, and is never forgiven.
+- **Failures count as slow.** An upstream returning instant 500s has excellent latency; without a
+  penalty sample, EWMA would send it everything.
+- **Unmeasured upstreams** start from the pool's average, not zero, so a newcomer is not flooded.
+- **Round-robin indexes into the eligible set.** "Skip to the next healthy one" would give the
+  neighbour of a dead upstream double load.
+- **A client disconnect is neutral** to the breaker, and returns any half-open probe permit it held.
+
+## 6. Memory bounds
+
+Everything that can grow with traffic has a cap and a defined behaviour at the cap.
+
+| Resource | Bound | At the limit |
+|---|---|---|
+| Connections | `max_connections` | wait in kernel backlog |
+| In-flight requests | `max_in_flight_requests` | 503 immediately, never queued |
+| HTTP/2 streams per connection | `h2_max_concurrent_streams` | client must wait (protocol) |
+| Body bytes in transit | `max_buffer_bytes` per direction | reads stop; TCP / h2 flow control pushes back |
+| Request headers | same buffer (h1), 16 KiB list (h2) | connection or stream rejected |
+| Rate-limit entries | `max_tracked_clients` | shared overflow bucket (below) |
+| Idle upstream connections | `max_idle_connections` per upstream | closed |
+| Dashboard history | fixed-size ring | oldest overwritten |
+| Metric series | labels come from config only, never from request data | cannot grow |
+
+**Estimate with the sample config.** A request holds up to 4 buffers (read and write, on each
+side): `4096 × 4 × 64 KiB = 1 GiB`. Connections that are still sending headers hold up to
+`10,000 × 64 KiB ≈ 625 MiB`. So a hostile worst case is about 1.6 GiB plus small per-task overhead,
+while idle connections cost closer to 8-16 KiB each. This is arithmetic, not a measurement: Phase 5
+checks it against observed RSS. hyper's HTTP/2 defaults (1 MiB server and 2 MiB client stream
+windows) would allow many times more, which is why ballast sets every one explicitly.
+
+**When the rate-limit table is full.** Clients already tracked are unaffected. New ones in that
+shard share one overflow bucket. Evicting live entries would let an attacker with many addresses
+flush the table to reset their own bucket; admitting untracked clients freely would disable the
+limiter exactly when it is needed. The cost: during such a flood, new legitimate clients share the
+attacker's allowance.
+
+**TTL eviction loses nothing.** A bucket idle for longer than `burst / rate` has refilled, so it is
+identical to no bucket. Validation requires the TTL to be at least that long.
+
+## 7. Reload and shutdown
+
+**Reload.** `SIGHUP` or a content change triggers read → parse → validate → build → `store`. Any
+failure logs the reason and keeps the running config. Polling the file, rather than using inotify,
+avoids a dependency and handles editors and Kubernetes, which replace files instead of writing them.
+Listener addresses, `[limits]`, and the rate-limit table size are fixed at startup; changing them
+logs a warning. Requests in progress finish on the upstream they started with.
+
+**Shutdown.** On `SIGINT`/`SIGTERM`:
+
+1. The accept loop exits and drops the listener, so new connections are refused.
+2. `GracefulShutdown` sends HTTP/2 `GOAWAY` and disables HTTP/1.1 keep-alive.
+3. In-flight requests get up to `drain_timeout_ms`.
+4. Whatever remains is aborted through the `JoinSet`, and the process exits.
+
+## 8. Checked before relying on it
+
+A throwaway spike against hyper 1.13.1 and hyper-util 0.1.23 confirmed:
+
+| Assumption | Observed |
+|---|---|
+| `header_read_timeout` covers a client that never sends a byte | closed at the timeout |
+| ... and one that stalls partway through the HTTP/2 preface | closed at the timeout |
+| ... and an idle HTTP/1.1 keep-alive connection | closed at the timeout |
+| A guard inside the body is held while the client stalls | in-flight stayed 1 |
+| ... and released when the client disconnects | in-flight returned to 0 |
+| Graceful drain lets an in-flight h2c request finish | 200, complete body |
+
+## 9. Known limitations
+
+- An idle HTTP/2 client that answers keep-alive pings keeps its connection slot indefinitely.
+- The client IP is the TCP peer. Behind another load balancer all traffic would share one bucket;
+  a trusted-proxy setting would be needed first.
+- The breaker judges response headers. An upstream that sends `200` and then dies mid-body does not
+  trip it.

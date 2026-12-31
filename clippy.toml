@@ -1,0 +1,5 @@
+# The crate denies unwrap/expect/panic (see [lints.clippy] in Cargo.toml).
+# Tests are the one place where aborting on a surprise is the right behaviour.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

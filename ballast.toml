@@ -1,0 +1,96 @@
+# ballast sample configuration.
+#
+# All durations are integer milliseconds. Unknown keys are rejected, so typos fail loudly.
+# [R] = applied on hot reload (SIGHUP or file change). Everything else needs a restart.
+
+[server]
+listen = "127.0.0.1:8080"
+# Closes connections that are silent, slow to send headers (slowloris), or idle in keep-alive.
+header_read_timeout_ms = 10_000
+# On SIGINT/SIGTERM: how long in-flight requests get to finish before they are cut off.
+drain_timeout_ms = 15_000
+
+# Metrics and dashboard. Unauthenticated, so keep it on loopback or a private network.
+[admin]
+listen = "127.0.0.1:9090"
+
+[reload]
+# Poll this file for content changes. 0 = SIGHUP only.
+watch_interval_ms = 2_000
+
+# Hard ceilings. docs/ARCHITECTURE.md derives worst-case memory from these numbers.
+[limits]
+max_connections = 10_000          # beyond this, clients queue in the kernel accept backlog
+max_in_flight_requests = 4_096    # beyond this, requests are shed with 503
+max_buffer_bytes = 65_536         # per connection (h1) or per stream (h2), per direction
+h2_max_concurrent_streams = 128
+h2_connection_window_bytes = 262_144
+
+# Per-client token bucket. IPv4 is keyed by address, IPv6 by /64 prefix.
+[rate_limit]
+enabled = true                    # [R]
+requests_per_second = 100         # [R]
+burst = 200                       # [R]
+max_tracked_clients = 65_536
+idle_ttl_ms = 60_000              # [R] must be >= burst / requests_per_second
+
+# ---------------------------------------------------------------- pools [R]
+
+[[pools]]
+name = "api"
+balancer = "ewma"                 # round_robin | least_connections | ewma
+ewma_decay_ms = 10_000            # time constant: smaller reacts faster but is noisier
+protocol = "http1"                # to upstreams: http1 | http2 (cleartext, prior knowledge)
+connect_timeout_ms = 1_000
+response_timeout_ms = 5_000       # until response headers; routes may override
+max_idle_connections = 128        # per upstream
+upstreams = ["127.0.0.1:9001", "127.0.0.1:9002", "127.0.0.1:9003"]
+
+[pools.health_check]
+path = "/health"
+interval_ms = 2_000
+timeout_ms = 500
+healthy_threshold = 2             # consecutive successes before an upstream rejoins
+unhealthy_threshold = 3           # consecutive failures before an upstream is removed
+
+[pools.circuit_breaker]
+failure_threshold = 5             # consecutive 5xx, timeouts or connect errors
+open_ms = 10_000                  # how long to reject before probing
+half_open_probes = 2              # successful probes needed to close again
+
+[[pools]]
+name = "static"
+balancer = "round_robin"
+protocol = "http1"
+connect_timeout_ms = 500
+response_timeout_ms = 2_000
+max_idle_connections = 32
+upstreams = ["127.0.0.1:9101", "127.0.0.1:9102"]
+
+[pools.health_check]
+path = "/health"
+interval_ms = 5_000
+timeout_ms = 500
+healthy_threshold = 2
+unhealthy_threshold = 3
+
+[pools.circuit_breaker]
+failure_threshold = 5
+open_ms = 10_000
+half_open_probes = 1
+
+# ---------------------------------------------------------------- routes [R]
+# Longest path_prefix wins, and prefixes match whole segments: /static does not match /staticky.
+
+[[routes]]
+path_prefix = "/static"
+pool = "static"
+
+[[routes]]
+path_prefix = "/reports"
+pool = "api"
+response_timeout_ms = 30_000      # slow endpoint: overrides the pool's timeout
+
+[[routes]]
+path_prefix = "/"
+pool = "api"
