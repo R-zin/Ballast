@@ -34,12 +34,11 @@ ballast/
 │   │   ├── server.rs           accept loop, connection cap, drain                 [P1]
 │   │   ├── handler.rs          the request pipeline in section 3                  [P1]
 │   │   ├── headers.rs          hop-by-hop stripping, X-Forwarded-*                [P1]
-│   │   └── body.rs             TrackedBody: carries RAII guards to end of body    [P1]
+│   │   ├── body.rs             TrackedBody: carries RAII guards to end of body    [P1]
+│   │   └── exchange.rs         what each exchange says about its upstream         [P2]
 │   ├── balancer/
-│   │   ├── mod.rs              Balancer enum, eligibility filter                  [P1]
-│   │   ├── round_robin.rs                                                         [P1]
-│   │   ├── least_conn.rs                                                          [P2]
-│   │   └── ewma.rs                                                                [P2]
+│   │   ├── mod.rs              the three algorithms and their shared rotation    [P1-2]
+│   │   └── ewma.rs             packed atomic latency average                      [P2]
 │   ├── middleware/
 │   │   ├── mod.rs
 │   │   ├── rate_limit.rs       bounded, sharded token buckets                     [P3]
@@ -53,14 +52,14 @@ ballast/
 │       ├── mod.rs              admin listener and routes                          [P4]
 │       └── index.html          embedded with include_str!                         [P4]
 ├── tests/                      common/ (mock upstreams), proxy, shutdown, binary  [P1]
-│                               health + balancing [P2], resilience [P3], metrics [P4]
+│                               balancing [P2], resilience [P3], metrics [P4]
 ├── examples/mock_upstream.rs   upstream with adjustable latency/failure           [P5]
 ├── benches/                    baseline.js, spike_failover.js (k6)                [P5]
 └── .github/workflows/ci.yml    fmt, clippy, test, k6 regression gate              [P5]
 ```
 
-`balancer` is an enum rather than `Box<dyn Balancer>`: the set is closed, and a `match` avoids both
-the allocation and the virtual call.
+The balancer matches on an enum rather than using `Box<dyn Balancer>`: the set of algorithms is
+closed, and all three share one rotation helper, so a trait would add indirection and no flexibility.
 
 ## 3. Request lifecycle
 
@@ -190,14 +189,43 @@ from invalidating the cache line that holds its neighbour's.
 
 - **EWMA score** = `latency × (in_flight + 1)`, lowest wins, with weight `1 - e^(-Δt/τ)` so that
   smoothing depends on elapsed time and not on request rate.
-- **Latency means time to response headers**, so large downloads do not look like slow servers.
+- **Latency runs from the end of the upload to the response headers**, so neither large downloads
+  nor slow uploads look like slow servers.
 - **Decay applies on read too.** Otherwise an upstream that was once slow gets no traffic, hence no
   new samples, and is never forgiven.
 - **Failures count as slow.** An upstream returning instant 500s has excellent latency; without a
-  penalty sample, EWMA would send it everything.
+  penalty sample (the response timeout), EWMA would send it everything.
+- **Clients that give up leave a sample as well**, as a lower bound that can only raise the estimate.
+  If clients time out before ballast does, it is the only evidence that an upstream became slow.
 - **Unmeasured upstreams** start from the pool's average, not zero, so a newcomer is not flooded.
-- **Round-robin indexes into the eligible set.** "Skip to the next healthy one" would give the
-  neighbour of a dead upstream double load.
+- **Near-ties are ties.** Scores within 25% of the best, after adding 1 ms to every latency, share
+  traffic in rotation. Strictly taking the minimum sent 299 of 300 sequential requests to one of
+  three identical servers, because its first sample happened to be the best.
+- **Rotation counts eligible upstreams only.** Skipping to the next eligible one would give the
+  neighbour of a dead or slow upstream double load.
+
+### Whose fault was it?
+
+Scores steer everyone's traffic, so one client must not be able to ruin them. `exchange.rs` watches
+the request body as it streams through and knows whose turn it is:
+
+| What happened | Client gets | Upstream's record |
+|---|---|---|
+| Deadline passed while waiting for the client's body | 408 | unchanged |
+| Client's body broke off | (gone) | unchanged |
+| Deadline passed otherwise | 504 | failure |
+| Connection failed or broke | 502 | failure |
+| Upstream answered 5xx | that response | failure |
+
+### Health checks
+
+One probe task per upstream, using a fresh connection each time, since a pooled one can outlive a
+server's ability to accept. Any 2xx passes. Upstreams start as `Unknown`, which accepts traffic; the
+first probe runs at once and decides alone, and later changes need a streak. A reload restarts the
+probes but keeps the verdicts. If every upstream is unhealthy, clients get 503.
+
+Reserved for Phase 3:
+
 - **A client disconnect is neutral** to the breaker, and returns any half-open probe permit it held.
 
 ## 6. Memory bounds
@@ -277,7 +305,10 @@ A throwaway spike against hyper 1.13.1 and hyper-util 0.1.23 confirmed:
 - A client that reads its response extremely slowly keeps its in-flight slot. Nothing times out a
   stalled body, only headers.
 - The response timeout runs until upstream *headers*, which usually follow the whole request body.
-  Slow uploads need a route with a longer timeout.
+  Slow uploads need a route with a longer timeout, or they end in 408.
+- `least_connections` and `round_robin` do not react to an upstream that fails quickly while its
+  health check passes; fast failures even keep its in-flight count low. Circuit breaking (Phase 3)
+  covers this.
 - HTTP/2 upstreams receive the upstream address as `:authority`; the original host is in
   `X-Forwarded-Host`. HTTP/1.1 upstreams receive the original `Host`.
 - `X-Forwarded-Proto` is always `http`, even if something in front of ballast terminated TLS.

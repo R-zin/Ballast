@@ -12,6 +12,7 @@ use hyper::{Method, Request, Response, StatusCode, Uri, Version};
 use tracing::{debug, warn};
 
 use super::body::{Guards, TrackedBody};
+use super::exchange::Exchange;
 use super::headers;
 use crate::config::Protocol;
 use crate::error::ProxyError;
@@ -77,18 +78,13 @@ async fn forward(
         Protocol::Http2 => Version::HTTP_2,
     };
 
+    let (parts, body) = request.into_parts();
+    let (exchange, body) = Exchange::begin(Arc::clone(&upstream), body, target.response_timeout);
+    let request = Request::from_parts(parts, body);
     // On timeout the request future is dropped, which cancels the upstream exchange.
-    let response =
-        tokio::time::timeout(target.response_timeout, upstream.client().request(request))
-            .await
-            .map_err(|_| ProxyError::Timeout)?
-            .map_err(|e| {
-                if e.is_connect() {
-                    ProxyError::Connect(e)
-                } else {
-                    ProxyError::Upstream(e)
-                }
-            })?;
+    let result =
+        tokio::time::timeout(target.response_timeout, upstream.client().request(request)).await;
+    let response = exchange.settle(result)?;
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         return Err(ProxyError::BadResponse);
     }

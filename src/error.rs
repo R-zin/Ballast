@@ -33,6 +33,12 @@ pub enum ProxyError {
     /// No route matches the path.
     #[error("no route")]
     NoRoute,
+    /// The client's request body broke off.
+    #[error("incomplete request body")]
+    ClientAborted,
+    /// The deadline passed while waiting for the client to send its request body.
+    #[error("request body timed out")]
+    ClientTimeout,
     /// `max_in_flight_requests` is reached.
     #[error("overloaded")]
     Overloaded,
@@ -59,6 +65,8 @@ impl ProxyError {
         match self {
             Self::Unsupported => StatusCode::NOT_IMPLEMENTED,
             Self::NoRoute => StatusCode::NOT_FOUND,
+            Self::ClientAborted => StatusCode::BAD_REQUEST,
+            Self::ClientTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::Overloaded | Self::NoUpstream => StatusCode::SERVICE_UNAVAILABLE,
             Self::Connect(_) | Self::Upstream(_) | Self::BadResponse => StatusCode::BAD_GATEWAY,
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,

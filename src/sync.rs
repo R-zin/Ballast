@@ -1,8 +1,22 @@
-//! Small concurrency helpers.
+//! Small concurrency helpers and the shared monotonic clock.
 
 use std::ops::Deref;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
+
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Microseconds since the clock was first read. Unlike `Instant`, this fits in an atomic.
+pub fn micros() -> u64 {
+    u64::try_from(START.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// The same clock in wrapping milliseconds, small enough to share an atomic word with a value.
+/// It wraps every 49.7 days, so compare readings only by `wrapping_sub`.
+pub fn millis() -> u32 {
+    (micros() / 1_000) as u32
+}
 
 /// Gives a value its own cache line.
 ///

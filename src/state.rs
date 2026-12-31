@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::balancer::Balancer;
-use crate::config::Config;
+use crate::config::{Config, HealthCheckConfig};
 use crate::error::ProxyError;
+use crate::sync::millis;
 use crate::upstream::Upstream;
 
 /// State shared by every task, behind one `Arc`.
@@ -17,6 +18,8 @@ pub struct AppState {
     snapshot: ArcSwap<Snapshot>,
     /// Admission control. Sized once at startup.
     pub admission: Arc<Semaphore>,
+    /// Signalled after each reload. Has one consumer, the health check supervisor.
+    pub reloaded: Notify,
 }
 
 /// Everything derived from one version of the config. Never mutated: a reload builds a new one
@@ -58,6 +61,7 @@ impl AppState {
         let permits = config.limits.max_in_flight_requests as usize;
         Self {
             admission: Arc::new(Semaphore::new(permits.min(Semaphore::MAX_PERMITS))),
+            reloaded: Notify::new(),
             snapshot: ArcSwap::from_pointee(Snapshot::build(config, None)),
         }
     }
@@ -76,12 +80,28 @@ impl AppState {
         let pool = &route.pool;
         let upstream = pool
             .balancer
-            .pick(&pool.upstreams)
+            .pick(&pool.upstreams, millis())
             .ok_or(ProxyError::NoUpstream)?;
         Ok(Target {
             upstream: Arc::clone(upstream),
             response_timeout: route.response_timeout,
         })
+    }
+
+    /// Every upstream with its pool's name and health check.
+    pub fn upstreams(&self) -> Vec<(String, Option<HealthCheckConfig>, Arc<Upstream>)> {
+        let snapshot = self.snapshot.load();
+        let checks = snapshot.config.pools.iter().map(|p| &p.health_check);
+        snapshot
+            .pools
+            .iter()
+            .zip(checks)
+            .flat_map(|(pool, check)| {
+                pool.upstreams
+                    .iter()
+                    .map(move |u| (pool.name.clone(), check.clone(), Arc::clone(u)))
+            })
+            .collect()
     }
 
     /// The config file polling interval, fixed at startup.
@@ -114,6 +134,7 @@ impl AppState {
         config.limits.clone_from(&old.config.limits);
         self.snapshot
             .store(Arc::new(Snapshot::build(config, Some(&old))));
+        self.reloaded.notify_one();
         ignored
     }
 }
