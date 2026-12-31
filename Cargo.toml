@@ -8,8 +8,8 @@ repository = "https://github.com/R-zin/Ballast"
 publish = false
 
 [dependencies]
-# Runtime. Features are listed one by one: "full" would also pull in process, fs and io-std.
-tokio = { version = "1.55", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+# Runtime. Features are listed one by one: "full" would also pull in process, io-std and parking_lot.
+tokio = { version = "1.55", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
 # HTTP. hyper owns the protocol state machines. hyper-util supplies the three parts we would
 # otherwise hand-write: h1/h2 auto-detection, connection draining, and a pooling client.
