@@ -1,7 +1,6 @@
 # ballast sample configuration.
 #
 # All durations are integer milliseconds. Unknown keys are rejected, so typos fail loudly.
-# The admin listener is parsed but not implemented yet; ballast logs a warning at startup.
 #
 # [R] = applied on hot reload (SIGHUP or file change). Everything else needs a restart.
 
@@ -12,7 +11,8 @@ header_read_timeout_ms = 10_000
 # On SIGINT/SIGTERM: how long in-flight requests get to finish before they are cut off.
 drain_timeout_ms = 15_000
 
-# Metrics and dashboard. Unauthenticated, so keep it on loopback or a private network.
+# Dashboard at /, Prometheus metrics at /metrics, JSON at /api/stats. Read-only but unauthenticated,
+# so keep it on loopback or a private network. Leave this section out to turn it off.
 [admin]
 listen = "127.0.0.1:9090"
 

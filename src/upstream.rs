@@ -12,6 +12,7 @@ use tracing::{info, warn};
 use crate::balancer::LatencyEwma;
 use crate::config::{CircuitBreakerConfig, LimitsConfig, PoolConfig, Protocol};
 use crate::health::HealthState;
+use crate::metrics::UpstreamMetrics;
 use crate::middleware::circuit_breaker::{CircuitBreaker, CircuitState, Permit};
 use crate::proxy::RequestBody;
 use crate::sync::InFlight;
@@ -44,6 +45,8 @@ pub struct Upstream {
     pub in_flight: Arc<InFlight>,
     /// Written only by this upstream's probe task.
     pub health: Arc<HealthState>,
+    /// What the admin side reports about it.
+    pub metrics: Arc<UpstreamMetrics>,
     latency: Arc<LatencyEwma>,
     latency_decay: Duration,
     circuit: Arc<CircuitBreaker>,
@@ -89,6 +92,7 @@ impl Upstream {
             protocol: settings.protocol,
             in_flight: previous.map_or_else(Arc::default, |p| Arc::clone(&p.in_flight)),
             health: previous.map_or_else(Arc::default, |p| Arc::clone(&p.health)),
+            metrics: previous.map_or_else(Arc::default, |p| Arc::clone(&p.metrics)),
             latency: previous.map_or_else(Arc::default, |p| Arc::clone(&p.latency)),
             latency_decay: pool.ewma_decay,
             circuit: previous.map_or_else(Arc::default, |p| Arc::clone(&p.circuit)),
@@ -118,6 +122,11 @@ impl Upstream {
     /// Whether the balancer may consider this upstream: healthy, and its circuit closed.
     pub fn accepts_traffic(&self) -> bool {
         self.health.accepts_traffic() && self.circuit_state() == CircuitState::Closed
+    }
+
+    /// Whether its pool has a circuit breaker.
+    pub fn has_circuit_breaker(&self) -> bool {
+        self.circuit_config.is_some()
     }
 
     /// The circuit's state; always `Closed` without a circuit breaker.
@@ -173,7 +182,9 @@ impl Upstream {
     /// For latency it counts as a very slow response, taking `penalty`. An upstream that instantly
     /// answers 500 would otherwise have the best latency in the pool and attract all its traffic.
     pub fn failed(&self, admitted: Admitted, penalty: Duration, now: u32) {
+        self.metrics.failures.increment();
         if admitted.report(false, now) == Some(CircuitState::Open) {
+            self.metrics.circuit_opened.increment();
             warn!(pool = self.pool, upstream = %self.address, "circuit opened");
         }
         self.latency.record(penalty, now, self.latency_decay);

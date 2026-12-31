@@ -38,6 +38,17 @@ pub enum Health {
     Unhealthy = 2,
 }
 
+impl Health {
+    /// The name used by the admin API.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Healthy => "healthy",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
+}
+
 /// An upstream's health, readable from any thread. `Relaxed`, as no other data hangs off it: a
 /// request that misses a change by a few nanoseconds could equally have arrived earlier.
 #[derive(Debug, Default)]

@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ballast</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1 8h14l-2.5 6h-9z' fill='%23257de0'/%3E%3Cpath d='M7 1h2v6H7z' fill='%23257de0'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: #f9f9f9; --surface: #fff; --ink: #191919; --muted: #666;
+    --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11, 11, 11, .1);
+    --blue: #257de0; --orange: #f47230; --aqua: #00b894;
+    --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #0b0b0b; --surface: #191919; --ink: #efefef; --muted: #9c9c9c;
+      --grid: #303030; --axis: #474747; --border: rgba(255, 255, 255, .1);
+      --blue: #338ced; --orange: #e76624; --aqua: #00a888;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    background: var(--page); color: var(--ink);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    max-width: 1240px; margin: 0 auto; padding: 20px 24px 40px;
+  }
+  h1 { font-size: 18px; letter-spacing: -.01em; }
+  h2 { font-size: 14px; font-weight: 600; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-bottom: 16px; }
+  header [role=status] { margin-left: auto; }
+  .muted, dt, th, figcaption span { color: var(--muted); }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+  main { display: grid; gap: 16px; }
+  main.stale { opacity: .5; }
+
+  /* A colored mark beside the text carries the state; the text itself stays readable ink. */
+  .state { display: inline-flex; align-items: center; gap: 6px; }
+  .state[hidden] { display: none; }
+  .state::before {
+    content: attr(data-icon); width: 16px; height: 16px; border-radius: 50%; flex: none;
+    display: grid; place-items: center; font: 700 11px/1 system-ui, sans-serif;
+    color: #fff; background: var(--muted);
+  }
+  .state.good::before { background: var(--good); }
+  .state.warning::before { background: var(--warning); color: #0b0b0b; }
+  .state.critical::before { background: var(--critical); }
+
+  #tiles { display: grid; grid-template-columns: 1.5fr repeat(4, 1fr); }
+  #tiles > div { padding: 14px 20px; border-left: 1px solid var(--grid); }
+  #tiles > div:first-child { border-left: 0; }
+  #tiles b { display: block; font-size: 28px; line-height: 1.2; font-weight: 600; letter-spacing: -.02em; }
+  #tiles > div:first-child b { font-size: 48px; line-height: 1.1; }
+  #tiles > div:not(:first-child) { display: flex; flex-direction: column; justify-content: end; }
+
+  #charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  figure { position: relative; display: flex; flex-direction: column; padding: 14px 16px 10px; min-width: 0; }
+  figcaption { display: flex; flex-wrap: wrap; gap: 2px 16px; align-items: baseline; margin-bottom: 8px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-left: auto; }
+  .key::before {
+    content: ""; display: inline-block; width: 14px; height: 2px; border-radius: 1px;
+    vertical-align: middle; margin-right: 6px; background: var(--color);
+  }
+  svg { display: block; width: 100%; height: 220px; flex: none; margin-top: auto; outline-offset: 4px; }
+  svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  svg .grid { stroke: var(--grid); }
+  svg .axis { stroke: var(--axis); }
+  svg .line { fill: none; stroke: var(--color); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  svg .area { fill: var(--color); opacity: .1; }
+  svg .dot { fill: var(--color); stroke: var(--surface); stroke-width: 2; }
+  .tip {
+    position: absolute; pointer-events: none; padding: 6px 10px; min-width: 120px;
+    font-size: 12px; box-shadow: 0 2px 8px rgba(0, 0, 0, .15); white-space: nowrap;
+  }
+  .tip b { display: inline-block; min-width: 56px; }
+
+  .pool { display: grid; gap: 8px; }
+  .upstreams { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+  .upstream { padding: 14px 16px; display: grid; gap: 10px; }
+  .upstream h3 { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+  dl { display: grid; grid-template-columns: auto auto; gap: 2px 12px; }
+  dd { text-align: right; font-variant-numeric: tabular-nums; }
+  .meter { height: 6px; border-radius: 3px; background: var(--grid); overflow: hidden; }
+  .meter i { display: block; height: 100%; background: var(--blue); }
+
+  #totals { padding: 14px 16px; display: grid; gap: 8px; }
+  #totals dl { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px 16px; }
+  #totals dd { text-align: left; font-weight: 600; }
+  details { padding: 12px 16px; }
+  summary { cursor: pointer; }
+  .scroll { max-height: 320px; overflow: auto; margin-top: 8px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 3px 10px; font-weight: 400; border-bottom: 1px solid var(--grid); }
+  thead th { position: sticky; top: 0; background: var(--surface); }
+
+  @media (max-width: 860px) {
+    #charts { grid-template-columns: 1fr; }
+    #tiles { grid-template-columns: 1fr 1fr; }
+    #tiles > div { border-left: 0; border-top: 1px solid var(--grid); }
+    #tiles > div:first-child { grid-column: 1 / -1; border-top: 0; }
+    #tiles > div:not(:first-child) { justify-content: start; }
+  }
+</style>
+
+<header>
+  <h1>ballast</h1>
+  <span class="muted" id="about"></span>
+  <span class="state" id="overall" data-icon="?" hidden></span>
+  <span role="status" class="state" id="link" data-icon="…">Connecting</span>
+</header>
+<main class="stale">
+  <section class="card" id="tiles" aria-label="Right now"></section>
+  <section id="charts" aria-label="Last two minutes"></section>
+  <section id="pools" aria-label="Upstreams" style="display: grid; gap: 16px"></section>
+  <section class="card" id="totals"></section>
+  <details class="card">
+    <summary>Chart data as a table</summary>
+    <div class="scroll"><table><thead></thead><tbody></tbody></table></div>
+  </details>
+</main>
+<noscript>This page needs JavaScript. The same data is at <a href="metrics">/metrics</a>.</noscript>
+
+<script>
+"use strict";
+const POLL_MS = 1000, TIMEOUT_MS = 3000, POINTS = 120;
+const $ = (selector) => document.querySelector(selector);
+
+/** Builds an element. Text always goes through textContent: names come from the config file. */
+function el(tag, attributes = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  node.append(...children);
+  return node;
+}
+function svg(tag, attributes, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attributes)) {
+    if (key === "color") node.style.setProperty("--color", value);
+    else node.setAttribute(key, value);
+  }
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+const count = (n) => (n < 10_000 ? n.toLocaleString("en") : compact.format(n));
+const rate = (n) => (n > 0 && n < 10 ? n.toFixed(1) : count(Math.round(n)));
+const percent = (part, whole) => {
+  const share = whole > 0 ? Math.min(100, (100 * part) / whole) : 0;
+  return share === 0 || share === 100 ? `${share}%` : share < 0.1 ? "<0.1%" : `${share.toFixed(1)}%`;
+};
+const ms = (n) =>
+  n == null ? "–" : n >= 1000 ? `${(n / 1000).toFixed(1)} s` : n >= 10 ? `${Math.round(n)} ms` : `${n.toFixed(1)} ms`;
+const duration = (s) => {
+  const [d, h, m] = [Math.floor(s / 86400), Math.floor(s / 3600) % 24, Math.floor(s / 60) % 60];
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+};
+
+/** The smallest of 1, 2, 2.5 or 5 times a power of ten that is at least `n`. */
+function nice(n) {
+  const power = 10 ** Math.floor(Math.log10(n));
+  return [1, 2, 2.5, 5, 10].find((step) => step * power >= n * 0.999999) * power;
+}
+
+/** A line chart of the last two minutes, with a crosshair that mouse and arrow keys can move. */
+class Chart {
+  constructor(title, note, series, format) {
+    Object.assign(this, { series, format, data: series.map(() => []), hover: null });
+    this.svg = svg("svg", { role: "img", tabindex: 0 });
+    this.title = title;
+    this.tip = el("div", { class: "tip card", hidden: "" });
+    this.values = series.map(() => el("span"));
+    const legend = series.map((s, i) => {
+      const key = el("span", { class: "key" }, `${s.name} `, this.values[i]);
+      key.style.setProperty("--color", s.color);
+      return key;
+    });
+    const caption = el("figcaption", {}, el("h2", {}, title), el("span", {}, note), el("div", { class: "legend" }, ...legend));
+    $("#charts").append(el("figure", { class: "card" }, caption, this.svg, this.tip));
+
+    // `hover` counts points back from now, so the crosshair stays put while the data moves on.
+    this.svg.addEventListener("pointermove", (event) => {
+      const { left, right, step } = this.geometry();
+      const x = event.clientX - this.svg.getBoundingClientRect().left;
+      this.point(x < left - 4 ? null : Math.round((right - x) / step));
+    });
+    this.svg.addEventListener("pointerleave", () => this.point(null));
+    this.svg.addEventListener("blur", () => this.point(null));
+    this.svg.addEventListener("focus", () => this.svg.matches(":focus-visible") && this.point(0));
+    this.svg.addEventListener("keydown", (event) => {
+      const move = { ArrowLeft: 1, ArrowRight: -1 }[event.key];
+      if (!move) return;
+      event.preventDefault();
+      this.point((this.hover ?? 0) + move);
+    });
+    new ResizeObserver(() => this.draw()).observe(this.svg);
+  }
+
+  geometry() {
+    const width = this.svg.clientWidth, left = 48, right = width - 10;
+    return { width, left, right, top: 8, bottom: 196, step: (right - left) / (POINTS - 1) };
+  }
+
+  point(back) {
+    const last = this.data[0].length - 1;
+    this.hover = back === null || last < 0 ? null : Math.max(0, Math.min(last, back));
+    this.draw();
+  }
+
+  update(data) {
+    this.data = data;
+    data.forEach((values, i) => (this.values[i].textContent = this.format(values.at(-1) ?? null)));
+    const now = this.series.map((s, i) => `${s.name} ${this.format(data[i].at(-1) ?? null)}`);
+    this.svg.setAttribute("aria-label", `${this.title}, last two minutes. Now: ${now.join(", ")}.`);
+    this.draw();
+  }
+
+  draw() {
+    const { width, left, right, top, bottom, step } = this.geometry();
+    if (width === 0) return;
+    const length = this.data[0].length;
+    const peak = Math.max(0, ...this.data.flat().filter((v) => v !== null));
+    const tick = nice((peak || 1) / 4), max = tick * Math.max(1, Math.ceil((peak || 1) / tick - 1e-9));
+    const x = (index) => right - (length - 1 - index) * step;
+    const y = (value) => bottom - (value / max) * (bottom - top);
+    const nodes = [];
+
+    for (let value = 0; value <= max * 1.001; value += tick) {
+      nodes.push(svg("line", { class: value ? "grid" : "axis", x1: left, x2: right, y1: y(value), y2: y(value) }));
+      nodes.push(svg("text", { x: left - 8, y: y(value) + 4, "text-anchor": "end" }, this.label(value, tick)));
+    }
+    for (const back of width < 420 ? [120, 60, 0] : [120, 90, 60, 30, 0]) {
+      const anchor = back === 0 ? "end" : back === 120 ? "start" : "middle";
+      const at = Math.max(left, right - back * step);
+      nodes.push(svg("text", { x: at, y: bottom + 18, "text-anchor": anchor }, back ? `−${back} s` : "now"));
+    }
+
+    this.series.forEach(({ color, area }, i) => {
+      // A gap in the data is a gap in the line: seconds without traffic have no latency.
+      const runs = [];
+      this.data[i].forEach((value, index) => {
+        if (value === null) return;
+        if (index === 0 || this.data[i][index - 1] === null) runs.push([]);
+        runs.at(-1).push([x(index), y(value)]);
+      });
+      for (const run of runs) {
+        const line = `M${run.map((p) => p.map((n) => n.toFixed(1)).join()).join("L")}`;
+        if (area) nodes.push(svg("path", { class: "area", color, d: `${line}V${bottom}H${run[0][0].toFixed(1)}Z` }));
+        nodes.push(run.length > 1 ? svg("path", { class: "line", color, d: line }) : svg("circle", { class: "dot", color, r: 4, cx: run[0][0], cy: run[0][1] }));
+      }
+    });
+
+    const index = length - 1 - this.hover;
+    if (this.hover !== null && index >= 0) {
+      nodes.push(svg("line", { class: "axis", x1: x(index), x2: x(index), y1: top, y2: bottom }));
+      this.series.forEach(({ color }, i) => {
+        const value = this.data[i][index];
+        if (value !== null) nodes.push(svg("circle", { class: "dot", color, r: 5, cx: x(index), cy: y(value) }));
+      });
+      this.showTip(index, x(index));
+    } else {
+      this.tip.hidden = true;
+    }
+    this.svg.replaceChildren(...nodes);
+  }
+
+  /** Axis labels share one precision, which the distance between ticks decides. */
+  label(value, tick) {
+    if (value >= 10_000) return compact.format(value);
+    const digits = Math.max(0, -Math.floor(Math.log10(tick) + 1e-9)) + (String(tick).includes("25") && tick < 10 ? 1 : 0);
+    return value.toLocaleString("en", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  }
+
+  showTip(index, x) {
+    const rows = this.series.map(({ name, color }, i) => {
+      const row = el("div", { class: "key" }, el("b", {}, this.format(this.data[i][index])), el("span", { class: "muted" }, name));
+      row.style.setProperty("--color", color);
+      return row;
+    });
+    const when = this.hover === 0 ? "now" : `${this.hover} s ago`;
+    this.tip.replaceChildren(el("div", { class: "muted" }, when), ...rows);
+    this.tip.hidden = false;
+    // Beside the crosshair, on whichever side has room.
+    const plot = this.svg.getBoundingClientRect(), figure = this.tip.offsetParent.getBoundingClientRect();
+    const offset = plot.left - figure.left + x, room = plot.width - x;
+    this.tip.style.top = `${plot.top - figure.top + 8}px`;
+    this.tip.style.left = `${room > this.tip.offsetWidth + 20 ? offset + 12 : offset - 12 - this.tip.offsetWidth}px`;
+  }
+}
+
+const throughput = new Chart("Throughput", "requests per second", [
+  { name: "All", color: "var(--blue)", area: true },
+  { name: "5xx", color: "var(--critical)" },
+], rate);
+const latency = new Chart("Latency", "over the last 10 s", [
+  { name: "p50", color: "var(--blue)" },
+  { name: "p95", color: "var(--aqua)" },
+  { name: "p99", color: "var(--orange)" },
+], ms);
+
+function tile(label, value, note) {
+  return el("div", {}, el("span", { class: "muted" }, label), el("b", {}, value), el("span", { class: "muted" }, note));
+}
+
+/** One verdict from health checks and circuit breaker: what this upstream's traffic is doing. */
+function verdict({ health, circuit }) {
+  if (health === "unhealthy") return ["critical", "✕", "Down: failing health checks"];
+  if (circuit === "open") return ["critical", "✕", "Down: circuit open"];
+  if (circuit === "half_open") return ["warning", "!", "Testing recovery"];
+  if (health === "healthy") return ["good", "✓", "Up"];
+  return ["", "?", health === null ? "Up, not health-checked" : "Not checked yet"];
+}
+
+function upstreamCard(upstream, poolRate) {
+  const [level, icon, text] = verdict(upstream);
+  const { requests_per_second: rps, errors_per_second: failures, latency_ms: p } = upstream.current;
+  const share = percent(rps, poolRate);
+  const meter = el("div", { class: "meter", role: "img", "aria-label": `${share} of the pool's traffic` }, el("i"));
+  meter.firstChild.style.width = poolRate > 0 ? `${(100 * rps) / poolRate}%` : "0";
+  const rows = [
+    ["Requests", `${rate(rps)}/s`],
+    ["Share of pool", share],
+    ["Failing", percent(failures, rps)],
+    ["p50 / p99", p ? `${ms(p.p50)} / ${ms(p.p99)}` : "–"],
+    ["In flight", count(upstream.in_flight)],
+    ["Health checks", { healthy: "passing", unhealthy: "failing", unknown: "pending" }[upstream.health] ?? "off"],
+    ["Circuit", upstream.circuit?.replace("_", "-") ?? "off"],
+  ];
+  return el("article", { class: "card upstream" },
+    el("div", {}, el("h3", {}, upstream.address), el("span", { class: `state ${level}`, "data-icon": icon }, text)),
+    meter,
+    el("dl", {}, ...rows.flatMap(([label, value]) => [el("dt", {}, label), el("dd", {}, value)])));
+}
+
+function render(stats) {
+  const { current, history, totals, upstreams } = stats;
+  const p = current.latency_ms;
+  const down = upstreams.filter((u) => verdict(u)[0] === "critical").length;
+  $("#about").textContent = `${stats.version} · up ${duration(stats.uptime_seconds)}`;
+  badge($("#overall"), down ? "critical" : "good", down ? "✕" : "✓",
+    down ? `${down} of ${upstreams.length} upstreams down` : `All ${upstreams.length} upstreams available`);
+
+  $("#tiles").replaceChildren(
+    tile("Requests per second", rate(current.requests_per_second), `average over ${stats.window_seconds} s`),
+    tile("p99 latency", ms(p?.p99), p ? `p50 ${ms(p.p50)}, p95 ${ms(p.p95)}` : "no recent traffic"),
+    tile("5xx responses", percent(current.errors_per_second, current.requests_per_second), `${rate(current.errors_per_second)} per second`),
+    tile("Requests in flight", count(stats.in_flight), "being proxied now"),
+    tile("Client connections", count(stats.connections), `${count(stats.tracked_clients)} in rate limiter`));
+
+  const columns = (key) => history.latency_ms.map((point) => point && point[key]);
+  throughput.update([history.requests_per_second, history.errors_per_second]);
+  latency.update([columns("p50"), columns("p95"), columns("p99")]);
+
+  const pools = Map.groupBy ? Map.groupBy(upstreams, (u) => u.pool) : upstreams.reduce(
+    (map, u) => map.set(u.pool, [...(map.get(u.pool) ?? []), u]), new Map());
+  $("#pools").replaceChildren(...[...pools].map(([name, members]) => {
+    const total = members.reduce((sum, u) => sum + u.current.requests_per_second, 0);
+    return el("div", { class: "pool" },
+      el("h2", {}, "Pool ", name, el("span", { class: "muted", style: "font-weight: 400" }, ` · ${rate(total)} requests per second`)),
+      el("div", { class: "upstreams" }, ...members.map((u) => upstreamCard(u, total))));
+  }));
+
+  const nonzero = Object.entries(totals.proxy_errors).filter(([, n]) => n > 0);
+  const list = (entries) => el("dl", {}, ...entries.map(([label, n]) =>
+    el("div", {}, el("dt", {}, label.replaceAll("_", " ")), el("dd", {}, n.toLocaleString("en")))));
+  $("#totals").replaceChildren(
+    el("h2", {}, "Since start"),
+    list([["requests", totals.requests], ...Object.entries(totals.by_status)]),
+    el("h2", {}, "Answered by ballast itself"),
+    nonzero.length ? list(nonzero) : el("p", { class: "muted" }, "None. Every response came from an upstream."));
+
+  if ($("details").open) table(history);
+}
+
+function table(history) {
+  const head = ["Seconds ago", "Requests/s", "5xx/s", "p50", "p95", "p99"];
+  const last = history.requests_per_second.length - 1;
+  $("thead").replaceChildren(el("tr", {}, ...head.map((text) => el("th", { scope: "col" }, text))));
+  $("tbody").replaceChildren(...history.requests_per_second.map((_, back) => {
+    const i = last - back, p = history.latency_ms[i];
+    const cells = [back, rate(history.requests_per_second[i]), rate(history.errors_per_second[i]), ms(p?.p50), ms(p?.p95), ms(p?.p99)];
+    return el("tr", {}, ...cells.map((text) => el("td", {}, String(text))));
+  }));
+}
+
+function badge(node, level, icon, text) {
+  if (node.textContent === text) return; // Screen readers announce every change.
+  node.className = `state ${level}`;
+  node.dataset.icon = icon;
+  node.textContent = text;
+  node.hidden = false;
+}
+function link(level, icon, text) {
+  badge($("#link"), level, icon, text);
+  $("main").classList.toggle("stale", level !== "good");
+}
+
+let latest = null;
+async function poll() {
+  try {
+    const response = await fetch("api/stats", { signal: AbortSignal.timeout(TIMEOUT_MS) });
+    if (!response.ok) throw new Error(response.statusText);
+    latest = await response.json();
+    render(latest);
+    link("good", "✓", "Live");
+  } catch (error) {
+    // Keeps the last values on screen, dimmed.
+    console.warn(error);
+    link("critical", "✕", "No connection, retrying");
+  }
+  // Rescheduled only when done, so a slow server is never asked twice at once.
+  if (!document.hidden) setTimeout(poll, POLL_MS);
+  else document.addEventListener("visibilitychange", poll, { once: true });
+}
+$("details").addEventListener("toggle", () => latest && table(latest.history));
+poll();
+</script>
+</html>

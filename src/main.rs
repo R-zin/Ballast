@@ -51,7 +51,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         source,
     })?;
     let config = Config::parse(&text)?;
-    config.warn_unenforced();
     if cli.check {
         info!("configuration is valid");
         return Ok(());
@@ -59,9 +58,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     let mut terminate = Terminate::new()?;
     let hangup = Hangup::new()?;
-    let listen = config.server.listen;
-    let server = Server::bind(config).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    let server = Server::bind(config)?;
     info!(address = %server.local_addr(), "listening");
+    if let Some(address) = server.admin_addr() {
+        info!(url = %format_args!("http://{address}/"), "dashboard");
+    }
 
     let (stop, stopped) = watch::channel(false);
     let reload = tokio::spawn(ballast::reload::run(

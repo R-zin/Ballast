@@ -10,6 +10,8 @@ use tokio::sync::{Notify, Semaphore};
 use crate::balancer::Balancer;
 use crate::config::{Config, HealthCheckConfig, RateLimitConfig};
 use crate::error::ProxyError;
+use crate::metrics::Metrics;
+use crate::metrics::sampler::Stats;
 use crate::middleware::rate_limit::RateLimiter;
 use crate::sync::{micros, millis};
 use crate::upstream::{Admitted, Upstream};
@@ -20,8 +22,13 @@ pub struct AppState {
     snapshot: ArcSwap<Snapshot>,
     /// Admission control. Sized once at startup.
     pub admission: Arc<Semaphore>,
+    admission_slots: usize,
     /// Token buckets. Outlives reloads, so an edited config does not refill everyone's bucket.
     pub limiter: RateLimiter,
+    /// Counters, written by the request path.
+    pub metrics: Metrics,
+    /// The latest digest of the counters, replaced once per second if there is an admin listener.
+    pub stats: ArcSwap<Stats>,
     /// Signalled after each reload. Has one consumer, the health check supervisor.
     pub reloaded: Notify,
 }
@@ -64,10 +71,13 @@ pub struct Target {
 impl AppState {
     /// Builds the initial state from a validated config.
     pub fn new(config: Config) -> Self {
-        let permits = config.limits.max_in_flight_requests as usize;
+        let slots = (config.limits.max_in_flight_requests as usize).min(Semaphore::MAX_PERMITS);
         Self {
-            admission: Arc::new(Semaphore::new(permits.min(Semaphore::MAX_PERMITS))),
+            admission: Arc::new(Semaphore::new(slots)),
+            admission_slots: slots,
             limiter: RateLimiter::default(),
+            metrics: Metrics::default(),
+            stats: ArcSwap::default(),
             reloaded: Notify::new(),
             snapshot: ArcSwap::from_pointee(Snapshot::build(config, None)),
         }
@@ -123,6 +133,12 @@ impl AppState {
                     .map(move |u| (pool.name.clone(), check.clone(), Arc::clone(u)))
             })
             .collect()
+    }
+
+    /// Requests being proxied right now: the admission slots in use.
+    pub fn in_flight(&self) -> usize {
+        self.admission_slots
+            .saturating_sub(self.admission.available_permits())
     }
 
     /// The config file polling interval, fixed at startup.

@@ -151,6 +151,7 @@ async fn respond(
 /// A proxy running inside the test process.
 pub struct Proxy {
     pub addr: SocketAddr,
+    admin: Option<SocketAddr>,
     pub state: Arc<AppState>,
     stop: watch::Sender<bool>,
     task: JoinHandle<DrainReport>,
@@ -162,6 +163,7 @@ impl Proxy {
         let (stop, stopped) = watch::channel(false);
         Self {
             addr: server.local_addr(),
+            admin: server.admin_addr(),
             state: server.state(),
             stop,
             task: tokio::spawn(server.run(stopped)),
@@ -170,6 +172,11 @@ impl Proxy {
 
     pub fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr)
+    }
+
+    /// Needs [`ADMIN`] in the config.
+    pub fn admin_url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.admin.unwrap())
     }
 
     pub fn begin_shutdown(&self) {
@@ -208,6 +215,8 @@ pool = "main"
 }
 
 pub const SERVER: &str = "[server]\nlisten = \"127.0.0.1:0\"\n";
+/// Goes after [`SERVER`].
+pub const ADMIN: &str = "[admin]\nlisten = \"127.0.0.1:0\"\n";
 
 pub fn h1_client() -> TestClient {
     Client::builder(TokioExecutor::new()).build(connector())
