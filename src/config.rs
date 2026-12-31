@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
-use hyper::http::uri::Authority;
+use hyper::http::uri::{Authority, PathAndQuery};
 use serde::{Deserialize, Deserializer};
 
 use crate::error::ConfigError;
@@ -325,18 +325,8 @@ impl Config {
         if self.rate_limit.as_ref().is_some_and(|r| r.enabled) {
             settings.push("rate_limit");
         }
-        if self.pools.iter().any(|p| p.health_check.is_some()) {
-            settings.push("health_check");
-        }
         if self.pools.iter().any(|p| p.circuit_breaker.is_some()) {
             settings.push("circuit_breaker");
-        }
-        if self
-            .pools
-            .iter()
-            .any(|p| p.balancer != BalancerKind::RoundRobin)
-        {
-            settings.push("balancer (using round_robin)");
         }
         if !settings.is_empty() {
             tracing::warn!(?settings, "not implemented yet, ignored");
@@ -439,9 +429,10 @@ impl PoolConfig {
             self.response_timeout,
         )?;
         if let Some(check) = &self.health_check {
-            ensure(check.path.starts_with('/'), || {
-                format!("pool {name:?} health_check.path must start with '/'")
-            })?;
+            ensure(
+                check.path.starts_with('/') && check.path.parse::<PathAndQuery>().is_ok(),
+                || format!("pool {name:?} health_check.path must be a path starting with '/'"),
+            )?;
             positive(
                 &format!("pool {name:?} health_check.interval_ms"),
                 check.interval,

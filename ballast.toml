@@ -1,8 +1,8 @@
 # ballast sample configuration.
 #
 # All durations are integer milliseconds. Unknown keys are rejected, so typos fail loudly.
-# The admin listener, rate limiting, health checks, circuit breaking and the least_connections and
-# ewma balancers are parsed but not implemented yet; ballast logs a warning for each at startup.
+# The admin listener, rate limiting and circuit breaking are parsed but not implemented yet;
+# ballast logs a warning for each at startup.
 #
 # [R] = applied on hot reload (SIGHUP or file change). Everything else needs a restart.
 
@@ -53,6 +53,7 @@ upstreams = ["127.0.0.1:9001", "127.0.0.1:9002", "127.0.0.1:9003"]
 path = "/health"
 interval_ms = 2_000
 timeout_ms = 500
+# The very first probe decides on its own; after that:
 healthy_threshold = 2             # consecutive successes before an upstream rejoins
 unhealthy_threshold = 3           # consecutive failures before an upstream is removed
 

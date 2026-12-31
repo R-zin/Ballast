@@ -4,7 +4,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ballast::config::Config;
@@ -32,37 +32,63 @@ pub type TestClient = Client<HttpConnector, Full<Bytes>>;
 /// `/echo` returns the request body.
 pub struct Mock {
     pub addr: SocketAddr,
-    hits: Arc<AtomicUsize>,
+    pub behaviour: Arc<Behaviour>,
     task: JoinHandle<()>,
+}
+
+/// Can be changed while the mock runs. `/health` ignores `delay_ms` and is not a hit.
+#[derive(Default)]
+pub struct Behaviour {
+    hits: AtomicUsize,
+    /// Added to every response.
+    pub delay_ms: AtomicU64,
+    /// Answer 500 to everything but `/health`.
+    pub failing: AtomicBool,
+    /// Answer 503 to `/health`.
+    pub unhealthy: AtomicBool,
 }
 
 impl Mock {
     pub async fn start(name: &'static str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&hits);
+        let behaviour = Arc::new(Behaviour::default());
+        let shared = Arc::clone(&behaviour);
         let task = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 stream.set_nodelay(true).unwrap();
-                let hits = Arc::clone(&counter);
+                let behaviour = Arc::clone(&shared);
                 tokio::spawn(async move {
-                    let service = service_fn(move |request| {
-                        hits.fetch_add(1, Ordering::Relaxed);
-                        respond(name, request)
-                    });
+                    let service =
+                        service_fn(move |request| respond(name, Arc::clone(&behaviour), request));
                     let _ = auto::Builder::new(TokioExecutor::new())
                         .serve_connection(TokioIo::new(stream), service)
                         .await;
                 });
             }
         });
-        Self { addr, hits, task }
+        Self {
+            addr,
+            behaviour,
+            task,
+        }
     }
 
     pub fn hits(&self) -> usize {
-        self.hits.load(Ordering::Relaxed)
+        self.behaviour.hits.load(Ordering::Relaxed)
+    }
+
+    pub fn set_delay(&self, ms: u64) {
+        self.behaviour.delay_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn set_failing(&self, on: bool) {
+        self.behaviour.failing.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_unhealthy(&self, on: bool) {
+        self.behaviour.unhealthy.store(on, Ordering::Relaxed);
     }
 }
 
@@ -74,9 +100,28 @@ impl Drop for Mock {
 
 async fn respond(
     name: &'static str,
+    behaviour: Arc<Behaviour>,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let path = request.uri().path().to_owned();
+    let status = |code| {
+        Response::builder()
+            .status(code)
+            .body(Full::default())
+            .unwrap()
+    };
+    if path == "/health" {
+        let down = behaviour.unhealthy.load(Ordering::Relaxed);
+        return Ok(status(if down { 503 } else { 200 }));
+    }
+    behaviour.hits.fetch_add(1, Ordering::Relaxed);
+    let delay = behaviour.delay_ms.load(Ordering::Relaxed);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    if behaviour.failing.load(Ordering::Relaxed) {
+        return Ok(status(500));
+    }
     let body = if let Some(ms) = path.strip_prefix("/sleep/") {
         tokio::time::sleep(Duration::from_millis(ms.parse().unwrap())).await;
         Bytes::from(name)
@@ -89,7 +134,10 @@ async fn respond(
         }
         Bytes::from(text)
     } else if path == "/echo" {
-        request.into_body().collect().await.unwrap().to_bytes()
+        match request.into_body().collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(_) => Bytes::new(), // Aborted upload.
+        }
     } else {
         Bytes::from(name)
     };
