@@ -21,7 +21,9 @@ ballast/
 ├── src/
 │   ├── main.rs                 CLI, runtime, signals                              [P1]
 │   ├── lib.rs                  module tree; lets tests run the proxy in-process
-│   ├── config.rs               schema, validation, SIGHUP + file-poll reload      [P1]
+│   ├── config.rs               schema and validation                              [P1]
+│   ├── reload.rs               SIGHUP + file-poll reload task                     [P1]
+│   ├── signals.rs              termination and hangup, with Windows stand-ins     [P1]
 │   ├── error.rs                ProxyError -> status code, ConfigError             [P1]
 │   ├── state.rs                Snapshot (routes + pools), rebuild on reload       [P1]
 │   ├── upstream.rs             Upstream: address, client, live atomics            [P1-3]
@@ -50,7 +52,7 @@ ballast/
 │   └── dashboard/
 │       ├── mod.rs              admin listener and routes                          [P4]
 │       └── index.html          embedded with include_str!                         [P4]
-├── tests/                      common/ (mock upstreams), proxy, reload, shutdown  [P1]
+├── tests/                      common/ (mock upstreams), proxy, shutdown, binary  [P1]
 │                               health + balancing [P2], resilience [P3], metrics [P4]
 ├── examples/mock_upstream.rs   upstream with adjustable latency/failure           [P5]
 ├── benches/                    baseline.js, spike_failover.js (k6)                [P5]
@@ -127,8 +129,10 @@ Two details carry most of the correctness:
                                ├─ cursor: AtomicUsize      (round-robin)
                                └─ upstreams: Vec<Arc<Upstream>>
                                               │
-        Arc<Upstream> is REUSED across reloads when pool and address are unchanged,
-        so in-flight counts, latency history, and breaker state survive a config edit.
+        A reload builds new Upstreams, but one with the same pool and address INHERITS its
+        predecessor's live atomics (behind their own Arc), so counts, latency history and
+        breaker state survive a config edit. It also inherits the client and its warm
+        connections, unless the edit changed a setting the client is built from.
                                               │
                                               ├─ in_flight: CachePadded<AtomicUsize>
                                               ├─ ewma:      CachePadded<AtomicU64>   packed
@@ -203,6 +207,7 @@ Everything that can grow with traffic has a cap and a defined behaviour at the c
 | Resource | Bound | At the limit |
 |---|---|---|
 | Connections | `max_connections` | wait in kernel backlog |
+| Kernel accept backlog | 4096, clamped to `net.core.somaxconn` | SYN dropped, client retries after 1 s |
 | In-flight requests | `max_in_flight_requests` | 503 immediately, never queued |
 | HTTP/2 streams per connection | `h2_max_concurrent_streams` | client must wait (protocol) |
 | Body bytes in transit | `max_buffer_bytes` per direction | reads stop; TCP / h2 flow control pushes back |
@@ -219,6 +224,12 @@ while idle connections cost closer to 8-16 KiB each. This is arithmetic, not a m
 checks it against observed RSS. hyper's HTTP/2 defaults (1 MiB server and 2 MiB client stream
 windows) would allow many times more, which is why ballast sets every one explicitly.
 
+**What small windows cost.** A stream can move at most one window per round trip, so 64 KiB caps a
+single HTTP/2 stream at about 1.3 MB/s over a 50 ms path. Raise `max_buffer_bytes` for bulk transfer
+over long links. An HTTP/2 peer that leaves Nagle's algorithm on suffers even locally: its last
+partial segment waits for a delayed ACK, about 40 ms per window. ballast sets `TCP_NODELAY` on both
+of its own sides.
+
 **When the rate-limit table is full.** Clients already tracked are unaffected. New ones in that
 shard share one overflow bucket. Evicting live entries would let an attacker with many addresses
 flush the table to reset their own bucket; admitting untracked clients freely would disable the
@@ -231,9 +242,11 @@ identical to no bucket. Validation requires the TTL to be at least that long.
 ## 7. Reload and shutdown
 
 **Reload.** `SIGHUP` or a content change triggers read → parse → validate → build → `store`. Any
-failure logs the reason and keeps the running config. Polling the file, rather than using inotify,
+failure logs the reason and keeps the running config. A polled change is applied once two
+consecutive polls agree, because a half-written file can be valid TOML that merely lacks its last
+routes. Polling the file, rather than using inotify,
 avoids a dependency and handles editors and Kubernetes, which replace files instead of writing them.
-Listener addresses, `[limits]`, and the rate-limit table size are fixed at startup; changing them
+`[server]`, `[admin]`, `[reload]`, `[limits]`, and the rate-limit table size are fixed at startup; changing them
 logs a warning. Requests in progress finish on the upstream they started with.
 
 **Shutdown.** On `SIGINT`/`SIGTERM`:
@@ -261,5 +274,12 @@ A throwaway spike against hyper 1.13.1 and hyper-util 0.1.23 confirmed:
 - An idle HTTP/2 client that answers keep-alive pings keeps its connection slot indefinitely.
 - The client IP is the TCP peer. Behind another load balancer all traffic would share one bucket;
   a trusted-proxy setting would be needed first.
+- A client that reads its response extremely slowly keeps its in-flight slot. Nothing times out a
+  stalled body, only headers.
+- The response timeout runs until upstream *headers*, which usually follow the whole request body.
+  Slow uploads need a route with a longer timeout.
+- HTTP/2 upstreams receive the upstream address as `:authority`; the original host is in
+  `X-Forwarded-Host`. HTTP/1.1 upstreams receive the original `Host`.
+- `X-Forwarded-Proto` is always `http`, even if something in front of ballast terminated TLS.
 - The breaker judges response headers. An upstream that sends `200` and then dies mid-body does not
   trip it.

@@ -1,6 +1,9 @@
 # ballast sample configuration.
 #
 # All durations are integer milliseconds. Unknown keys are rejected, so typos fail loudly.
+# The admin listener, rate limiting, health checks, circuit breaking and the least_connections and
+# ewma balancers are parsed but not implemented yet; ballast logs a warning for each at startup.
+#
 # [R] = applied on hot reload (SIGHUP or file change). Everything else needs a restart.
 
 [server]

@@ -11,6 +11,16 @@ pub mod health;
 pub mod metrics;
 pub mod middleware;
 pub mod proxy;
+pub mod reload;
+pub mod signals;
 pub mod state;
 pub mod sync;
 pub mod upstream;
+
+use tokio::sync::watch;
+
+/// Resolves once shutdown is requested. A dropped sender counts as a request: whoever could have
+/// asked for a clean stop is gone.
+pub(crate) async fn shutdown_requested(signal: &mut watch::Receiver<bool>) {
+    let _ = signal.wait_for(|stop| *stop).await;
+}
