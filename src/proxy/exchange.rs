@@ -1,6 +1,6 @@
 //! Decides what each exchange says about the upstream, and what it does not.
 //!
-//! Latency scores (and, from Phase 3, circuit breakers) steer everyone's traffic, so a client must
+//! Latency scores and circuit breakers steer everyone's traffic, so a client must
 //! not be able to ruin a healthy upstream's record by uploading slowly or hanging up. The request
 //! body is therefore watched as it passes through, to know at any moment whose turn it is.
 
@@ -10,14 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use hyper::Response;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
+use hyper::{Response, StatusCode};
 use hyper_util::client::legacy::Error as ClientError;
 use tokio::time::error::Elapsed;
 
 use crate::error::ProxyError;
 use crate::sync::{micros, millis};
-use crate::upstream::Upstream;
+use crate::upstream::{Admitted, Upstream};
 
 /// Upload progress, in one word shared by the request body and the [`Exchange`].
 ///
@@ -81,6 +81,8 @@ fn finished_now() -> u64 {
 #[derive(Debug)]
 pub struct Exchange {
     upstream: Arc<Upstream>,
+    /// Taken when the outcome is reported. Dropping it instead is neutral for the circuit breaker.
+    admitted: Option<Admitted>,
     upload: Arc<Upload>,
     /// What a failure costs the upstream's latency average.
     penalty: Duration,
@@ -91,6 +93,7 @@ impl Exchange {
     /// Starts an exchange and wraps its request body.
     pub fn begin(
         upstream: Arc<Upstream>,
+        admitted: Admitted,
         body: Incoming,
         penalty: Duration,
     ) -> (Self, RequestBody) {
@@ -101,6 +104,7 @@ impl Exchange {
         }));
         let exchange = Self {
             upstream,
+            admitted: Some(admitted),
             upload: Arc::clone(&upload),
             penalty,
             settled: false,
@@ -120,11 +124,16 @@ impl Exchange {
         self.settled = true;
         let upload = self.upload.load(Ordering::Relaxed);
         match result {
+            Ok(Ok(response)) if response.status() == StatusCode::SWITCHING_PROTOCOLS => {
+                self.failed();
+                Err(ProxyError::BadResponse)
+            }
             Ok(Ok(response)) => {
                 if response.status().is_server_error() {
                     self.failed();
-                } else if let Some(latency) = self.waited() {
-                    self.upstream.record_latency(latency, millis());
+                } else if let Some(admitted) = self.admitted.take() {
+                    let latency = self.waited();
+                    self.upstream.succeeded(admitted, latency, millis());
                 }
                 Ok(response)
             }
@@ -145,10 +154,10 @@ impl Exchange {
         }
     }
 
-    /// A failure counts as a very slow response. An upstream that instantly answers 500 would
-    /// otherwise have the best latency in the pool and attract all of its traffic.
-    fn failed(&self) {
-        self.upstream.record_latency(self.penalty, millis());
+    fn failed(&mut self) {
+        if let Some(admitted) = self.admitted.take() {
+            self.upstream.failed(admitted, self.penalty, millis());
+        }
     }
 
     /// How long the upstream alone has kept us waiting: time since the upload ended. `None` while
@@ -163,6 +172,9 @@ impl Drop for Exchange {
     /// Dropped unsettled: the client left before the response came. If clients give up sooner than
     /// `response_timeout`, this is the *only* evidence that an upstream has become slow. Without
     /// it, the upstream would keep its old, good score and go on receiving traffic.
+    ///
+    /// The circuit breaker is not told. Leaving early is up to the client, and anyone could open
+    /// everyone's circuits by hanging up a few times.
     fn drop(&mut self) {
         if !self.settled
             && let Some(latency) = self.waited()

@@ -1,8 +1,7 @@
 # ballast sample configuration.
 #
 # All durations are integer milliseconds. Unknown keys are rejected, so typos fail loudly.
-# The admin listener, rate limiting and circuit breaking are parsed but not implemented yet;
-# ballast logs a warning for each at startup.
+# The admin listener is parsed but not implemented yet; ballast logs a warning at startup.
 #
 # [R] = applied on hot reload (SIGHUP or file change). Everything else needs a restart.
 
@@ -29,13 +28,14 @@ max_buffer_bytes = 65_536         # per connection (h1) or per stream (h2), per 
 h2_max_concurrent_streams = 128
 h2_connection_window_bytes = 262_144
 
-# Per-client token bucket. IPv4 is keyed by address, IPv6 by /64 prefix.
+# Per-client token bucket [R]. IPv4 is keyed by address, IPv6 by /64 prefix. Turn it off for load
+# tests: a load generator is a single client.
 [rate_limit]
-enabled = true                    # [R]
-requests_per_second = 100         # [R]
-burst = 200                       # [R]
-max_tracked_clients = 65_536
-idle_ttl_ms = 60_000              # [R] must be >= burst / requests_per_second
+enabled = true
+requests_per_second = 100
+burst = 200
+max_tracked_clients = 65_536      # at least 1024; beyond it, new clients share overflow buckets
+idle_ttl_ms = 60_000              # must be >= burst / requests_per_second
 
 # ---------------------------------------------------------------- pools [R]
 

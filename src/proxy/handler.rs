@@ -8,7 +8,7 @@ use std::sync::Arc;
 use hyper::body::Incoming;
 use hyper::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use hyper::http::uri::{Authority, PathAndQuery, Scheme};
-use hyper::{Method, Request, Response, StatusCode, Uri, Version};
+use hyper::{Method, Request, Response, Uri, Version};
 use tracing::{debug, warn};
 
 use super::body::{Guards, TrackedBody};
@@ -51,6 +51,9 @@ async fn forward(
     client: SocketAddr,
     mut request: Request<Incoming>,
 ) -> Result<Response<TrackedBody>, ProxyError> {
+    // First, and before taking an admission slot: a client over its limit must not hold resources
+    // that belong to everyone just to be told no.
+    state.check_rate(client.ip())?;
     if request.method() == Method::CONNECT {
         return Err(ProxyError::Unsupported);
     }
@@ -79,15 +82,17 @@ async fn forward(
     };
 
     let (parts, body) = request.into_parts();
-    let (exchange, body) = Exchange::begin(Arc::clone(&upstream), body, target.response_timeout);
+    let (exchange, body) = Exchange::begin(
+        Arc::clone(&upstream),
+        target.admitted,
+        body,
+        target.response_timeout,
+    );
     let request = Request::from_parts(parts, body);
     // On timeout the request future is dropped, which cancels the upstream exchange.
     let result =
         tokio::time::timeout(target.response_timeout, upstream.client().request(request)).await;
     let response = exchange.settle(result)?;
-    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-        return Err(ProxyError::BadResponse);
-    }
 
     let (mut parts, body) = response.into_parts();
     headers::strip_hop_by_hop(&mut parts.headers);
@@ -124,8 +129,8 @@ fn error_response(error: &ProxyError) -> Response<TrackedBody> {
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-    if status == StatusCode::SERVICE_UNAVAILABLE {
-        headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    if let Some(seconds) = error.retry_after() {
+        headers.insert(RETRY_AFTER, HeaderValue::from(seconds));
     }
     response
 }

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use hyper::StatusCode;
 
@@ -39,12 +40,21 @@ pub enum ProxyError {
     /// The deadline passed while waiting for the client to send its request body.
     #[error("request body timed out")]
     ClientTimeout,
+    /// The client used up its rate limit.
+    #[error("rate limit exceeded")]
+    RateLimited {
+        /// Time until its next request would pass.
+        retry_after: Duration,
+    },
     /// `max_in_flight_requests` is reached.
     #[error("overloaded")]
     Overloaded,
-    /// The pool has no upstream that may take traffic.
+    /// Every upstream of the pool is unhealthy or has an open circuit.
     #[error("no upstream available")]
-    NoUpstream,
+    NoUpstream {
+        /// Time until one may take traffic again, as far as that is known.
+        retry_after: Duration,
+    },
     /// The connection to the upstream could not be established.
     #[error("cannot connect to upstream")]
     Connect(#[source] hyper_util::client::legacy::Error),
@@ -67,9 +77,21 @@ impl ProxyError {
             Self::NoRoute => StatusCode::NOT_FOUND,
             Self::ClientAborted => StatusCode::BAD_REQUEST,
             Self::ClientTimeout => StatusCode::REQUEST_TIMEOUT,
-            Self::Overloaded | Self::NoUpstream => StatusCode::SERVICE_UNAVAILABLE,
+            Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::Overloaded | Self::NoUpstream { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::Connect(_) | Self::Upstream(_) | Self::BadResponse => StatusCode::BAD_GATEWAY,
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
         }
+    }
+
+    /// The `Retry-After` value in seconds, for errors that pass with time. Rounded up, because a
+    /// client that comes back a moment early is refused again.
+    pub fn retry_after(&self) -> Option<u64> {
+        let wait = match self {
+            Self::RateLimited { retry_after } | Self::NoUpstream { retry_after } => *retry_after,
+            Self::Overloaded => Duration::ZERO,
+            _ => return None,
+        };
+        Some((wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1))
     }
 }

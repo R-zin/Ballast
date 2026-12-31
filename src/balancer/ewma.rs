@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::sync::CachePadded;
+use crate::sync::{CachePadded, millis_between};
 
 /// A time-decayed latency average.
 ///
@@ -48,6 +48,11 @@ impl LatencyEwma {
         self.update(sample, now, decay, |estimate| bound > estimate);
     }
 
+    /// Returns to "never measured".
+    pub fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
     fn update(&self, sample: Duration, now: u32, decay: Duration, applies: impl Fn(f32) -> bool) {
         let sample = micros(sample);
         let mut word = self.0.load(Ordering::Relaxed);
@@ -79,10 +84,7 @@ impl LatencyEwma {
 
 /// The fraction of an average that survives from `updated` to `now`.
 fn retained(updated: u32, now: u32, decay: Duration) -> f32 {
-    // Signed distance on a wrapping clock. A thread that read `now` just before another stored a
-    // later timestamp sees a small negative age; unsigned arithmetic would call that 49 days and
-    // throw the average away.
-    let age = now.wrapping_sub(updated).cast_signed().max(0);
+    let age = millis_between(updated, now);
     (-(age as f32) / (decay.as_secs_f32() * 1_000.0)).exp()
 }
 
@@ -151,6 +153,15 @@ mod tests {
         let ewma = LatencyEwma::default();
         ewma.record(ms(100), u32::MAX - 499, DECAY);
         close(ewma.get(500, DECAY), 100.0 * 0.3679); // 1,000 ms later, across zero
+    }
+
+    #[test]
+    fn an_upstream_idle_for_weeks_accepts_samples_again() {
+        const DAY: u32 = 24 * 60 * 60 * 1_000;
+        let ewma = LatencyEwma::default();
+        ewma.record(ms(5_000), 0, DECAY);
+        ewma.record(ms(10), 30 * DAY, DECAY);
+        close(ewma.get(30 * DAY, DECAY), 10.0);
     }
 
     #[test]
