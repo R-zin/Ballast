@@ -46,3 +46,44 @@ jobs:
           rustup toolchain install "$version" --profile minimal && rustup default "$version"
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked
+
+  # Benchmarks this commit and the one before it on the same machine, and fails if p99 latency or the
+  # error rate got worse. Absolute numbers from shared runners mean little; the comparison does.
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      K6_VERSION: 2.4.0
+      K6_SHA256: 25f2817218a45f3d9182e3302b09fb0fc1c138811b1314b36549121f1c79b84f
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2 # HEAD^1 is the target branch in a pull request, and the previous commit on main.
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install k6
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/k6.deb" \
+            "https://dl.k6.io/deb/dists/stable/main/binary-amd64/k6-v$K6_VERSION-amd64.deb"
+          echo "$K6_SHA256  $RUNNER_TEMP/k6.deb" | sha256sum --check
+          sudo dpkg --install "$RUNNER_TEMP/k6.deb"
+      - name: Build both versions
+        run: |
+          cargo build --release --locked
+          git worktree add "$RUNNER_TEMP/before" HEAD^1
+          cd "$RUNNER_TEMP/before"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target/before" cargo build --release --locked
+      # 99 means a limit was exceeded, which is not this commit's fault. After any other failure there is
+      # nothing to compare with (say, the older version rejects the configuration), and only the
+      # absolute limits apply.
+      - name: Benchmark the previous version
+        run: |
+          benches/run.sh --ballast target/before/release/ballast --out target/bench/before ||
+            [ $? -eq 99 ] || rm -r target/bench/before
+      - name: Benchmark this version
+        run: |
+          base=(); [ ! -d target/bench/before ] || base=(--base target/bench/before)
+          benches/run.sh --ballast target/release/ballast --out target/bench/after "${base[@]}"
+      - name: Write the job summary
+        if: always()
+        run: cat target/bench/after/*.md >> "$GITHUB_STEP_SUMMARY"

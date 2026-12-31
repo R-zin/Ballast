@@ -1,0 +1,31 @@
+# Configuration for benches/run.sh. The ports differ from the sample config's, so benchmarks can run
+# next to a development instance. There is no rate limit: a load generator is a single client.
+
+[server]
+listen = "127.0.0.1:18080"
+
+[admin]
+listen = "127.0.0.1:19090"
+
+[[pools]]
+name = "bench"
+balancer = "ewma"
+connect_timeout_ms = 500
+response_timeout_ms = 500
+upstreams = ["127.0.0.1:19001", "127.0.0.1:19002", "127.0.0.1:19003"]
+
+[pools.health_check]
+path = "/health"
+interval_ms = 500
+timeout_ms = 400
+healthy_threshold = 2
+unhealthy_threshold = 2
+
+[pools.circuit_breaker]
+failure_threshold = 5
+open_ms = 2_000
+half_open_probes = 2
+
+[[routes]]
+path_prefix = "/"
+pool = "bench"

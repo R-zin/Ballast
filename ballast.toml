@@ -1,4 +1,4 @@
-# ballast sample configuration.
+# ballast sample configuration. `cargo run --example mock_upstream` starts upstreams that match it.
 #
 # All durations are integer milliseconds. Unknown keys are rejected, so typos fail loudly.
 #
