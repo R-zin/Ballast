@@ -1,6 +1,6 @@
 # ballast architecture
 
-This is the design the code is built against. Each phase updates it when reality disagrees.
+This is the design the code is built against, and the reasons behind it.
 
 ## 1. Scope
 
@@ -18,45 +18,50 @@ ballast/
 ├── ballast.toml                annotated sample config
 ├── clippy.toml                 lets tests (only) unwrap
 ├── README.md                   what it is, results, how to run and profile it
-├── docs/ARCHITECTURE.md
+├── docs/
+│   ├── ARCHITECTURE.md
+│   └── book.toml, guide/       the user guide, built with mdBook
 ├── src/
-│   ├── main.rs                 CLI, runtime, signals                              [P1]
+│   ├── main.rs                 CLI, runtime, signals
 │   ├── lib.rs                  module tree; lets tests run the proxy in-process
-│   ├── config.rs               schema and validation                              [P1]
-│   ├── reload.rs               SIGHUP + file-poll reload task                     [P1]
-│   ├── signals.rs              termination and hangup, with Windows stand-ins     [P1]
-│   ├── error.rs                ProxyError -> status code, ConfigError             [P1]
-│   ├── state.rs                Snapshot (routes + pools), rebuild on reload       [P1]
-│   ├── upstream.rs             Upstream: address, client, live atomics            [P1-3]
-│   ├── sync.rs                 CachePadded, InFlightGuard, 32-bit ms clock        [P1-2]
-│   ├── health.rs               probe tasks and their supervisor                   [P2]
+│   ├── config.rs               schema and validation
+│   ├── reload.rs               SIGHUP + file-poll reload task
+│   ├── signals.rs              termination and hangup, with Windows stand-ins
+│   ├── error.rs                ProxyError -> status code, ConfigError
+│   ├── state.rs                Snapshot (routes + pools), rebuild on reload
+│   ├── upstream.rs             Upstream: address, client, live atomics
+│   ├── sync.rs                 CachePadded, InFlightGuard, 32-bit ms clock
+│   ├── health.rs               probe tasks and their supervisor
 │   ├── proxy/
 │   │   ├── mod.rs
-│   │   ├── server.rs           accept loop, connection cap, drain                 [P1]
-│   │   ├── handler.rs          the request pipeline in section 3                  [P1]
-│   │   ├── headers.rs          hop-by-hop stripping, X-Forwarded-*                [P1]
-│   │   ├── body.rs             TrackedBody: carries RAII guards to end of body    [P1]
-│   │   └── exchange.rs         what each exchange says about its upstream         [P2]
+│   │   ├── server.rs           accept loop, connection cap, drain
+│   │   ├── handler.rs          the request pipeline in section 3
+│   │   ├── headers.rs          hop-by-hop stripping, X-Forwarded-*
+│   │   ├── body.rs             TrackedBody: carries RAII guards to end of body
+│   │   └── exchange.rs         what each exchange says about its upstream
 │   ├── balancer/
-│   │   ├── mod.rs              the three algorithms and their shared rotation    [P1-2]
-│   │   └── ewma.rs             packed atomic latency average                      [P2]
+│   │   ├── mod.rs              the three algorithms and their shared rotation
+│   │   └── ewma.rs             packed atomic latency average
 │   ├── middleware/
 │   │   ├── mod.rs
-│   │   ├── rate_limit.rs       bounded, sharded token buckets                     [P3]
-│   │   └── circuit_breaker.rs  packed-word state machine                          [P3]
+│   │   ├── rate_limit.rs       bounded, sharded token buckets
+│   │   └── circuit_breaker.rs  packed-word state machine
 │   ├── metrics/
-│   │   ├── mod.rs              counters, and the guard that counts each request   [P4]
-│   │   ├── histogram.rs        log-linear atomic histogram                        [P4]
-│   │   ├── prometheus.rs       text exposition                                    [P4]
-│   │   └── sampler.rs          1 Hz windowed RPS and percentiles                  [P4]
+│   │   ├── mod.rs              counters, and the guard that counts each request
+│   │   ├── histogram.rs        log-linear atomic histogram
+│   │   ├── prometheus.rs       text exposition
+│   │   └── sampler.rs          1 Hz windowed RPS and percentiles
 │   └── dashboard/
-│       ├── mod.rs              admin listener and routes                          [P4]
-│       └── index.html          embedded with include_str!                         [P4]
-├── tests/                      common/ (mock upstreams), proxy, shutdown, binary  [P1]
-│                               balancing [P2], resilience [P3], metrics [P4]
-├── examples/mock_upstream.rs   fake upstreams with switchable failures            [P5]
-├── benches/                    k6 scripts, their config, and run.sh to run them   [P5]
-└── .github/workflows/ci.yml    fmt, clippy, test, k6 regression gate              [P5]
+│       ├── mod.rs              admin listener and routes
+│       └── index.html          embedded with include_str!
+├── tests/                      common/ (mock upstreams), proxy, shutdown, binary
+│                               balancing, resilience, metrics, and the examples in the guide
+├── examples/mock_upstream.rs   fake upstreams with switchable failures
+├── benches/                    k6 scripts, their config, and run.sh to run them
+├── site/                       the launch page: static files, no build step
+└── .github/workflows/
+    ├── ci.yml                  fmt, clippy, test, k6 regression gate
+    └── docs.yml                builds the guide, and publishes it from main
 ```
 
 The balancer matches on an enum rather than using `Box<dyn Balancer>`: the set of algorithms is
@@ -187,7 +192,7 @@ from invalidating the cache line that holds its neighbour's.
 - **Metrics scrapes are not a consistent cut.** Counters may differ by requests that finished during
   the scrape. Histogram `_count` is summed from the buckets, so each histogram agrees with itself.
 
-## 5. Balancing rules (Phases 2-3)
+## 5. Balancing rules
 
 - **EWMA score** = `latency × (in_flight + 1)`, lowest wins, with weight `1 - e^(-Δt/τ)` so that
   smoothing depends on elapsed time and not on request rate.

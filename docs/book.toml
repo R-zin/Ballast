@@ -1,0 +1,22 @@
+# The guide, published at https://r-zin.github.io/Ballast/. Preview it with `mdbook serve docs`.
+[book]
+title = "ballast guide"
+description = "How to install, configure and run ballast, an adaptive HTTP load balancer."
+language = "en"
+src = "guide"
+
+[build]
+build-dir = "../target/guide"
+create-missing = false
+
+[output.html]
+theme = "theme"
+default-theme = "light"
+preferred-dark-theme = "navy"
+additional-css = ["theme/ballast.css"]
+git-repository-url = "https://github.com/R-zin/Ballast"
+edit-url-template = "https://github.com/R-zin/Ballast/edit/main/docs/{path}"
+site-url = "/Ballast/"
+
+[output.html.fold]
+enable = false

@@ -6,7 +6,7 @@ An adaptive HTTP/1.1 and HTTP/2 reverse proxy and load balancer in Rust. It send
 upstream that is answering fastest, takes failing ones out within a few requests, and stays within
 fixed memory limits however much traffic arrives.
 
-- **Balancing:** latency-aware (EWMA with power of two choices), least connections, or round robin.
+- **Balancing:** latency-aware (EWMA latency × requests in flight), least connections, or round robin.
 - **Failure handling:** active health checks, plus a circuit breaker per upstream that also catches
   servers whose health check still passes.
 - **Overload protection:** per-client rate limits, and caps on connections, requests and buffers.
@@ -81,15 +81,17 @@ In a third, send some traffic, and watch it at <http://127.0.0.1:9090/>:
 for i in $(seq 60); do curl -sZ --parallel-max 20 -o /dev/null "localhost:8080/?[1-80]"; sleep 1; done
 ```
 
-While that runs, break an upstream. Its health check keeps passing, but the circuit breaker takes it
-out after five failures in a row:
+While that runs, break an upstream. Its health check keeps passing, but its share of the traffic drops
+to almost nothing after a few failures, and the fifth in a row opens its circuit:
 
 ```bash
 curl -X POST localhost:9003/_mock/error
 ```
 
-`hang` and `down` simulate other failures, and `ok` repairs it. [ballast.toml](ballast.toml) documents
-every setting. ballast applies changes to the file within two seconds, or at once on `SIGHUP`.
+`hang` and `down` simulate other failures, and `ok` repairs it.
+
+The [guide](https://r-zin.github.io/Ballast/) explains every setting, and how to run and monitor
+ballast in production. [ballast.toml](ballast.toml) shows all settings in one file. ballast applies changes to the file within two seconds, or at once on `SIGHUP`.
 
 The admin port is read-only but has no password. Keep it on loopback or a private network.
 
@@ -168,3 +170,19 @@ cargo clippy --all-targets -- -D warnings
 
 The integration tests run the real proxy against in-process upstreams, and need nothing else
 installed.
+
+### Guide and launch page
+
+The guide in `docs/` is built with [mdBook](https://rust-lang.github.io/mdBook/), and published to
+GitHub Pages from `main`. To preview it:
+
+```bash
+mdbook serve docs
+```
+
+The launch page in `site/` is plain HTML, CSS and JavaScript without a build step. Any static host can
+serve it. On Vercel, set the root directory to `site`. To preview it:
+
+```bash
+python3 -m http.server --directory site 8000
+```

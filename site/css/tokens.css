@@ -1,0 +1,63 @@
+/* The palette follows a ship from the air down: sky, sea at four depths, brass fittings, and red
+   lead, the paint below a hull's waterline. Red lead is only ever used for failure and for the hull. */
+@font-face {
+  font-family: "Archivo";
+  src: url("../fonts/archivo.woff2") format("woff2");
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Martian Mono";
+  src: url("../fonts/martian-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+:root {
+  --sky-high: oklch(86% 0.045 228);
+  --sky-low: oklch(95% 0.028 88);
+  --sun: oklch(97% 0.045 90);
+
+  --sea-far: oklch(62% 0.085 222);
+  --sea-surface: oklch(47% 0.095 228);
+  --sea-upper: oklch(34% 0.078 234);
+  --sea-mid: oklch(26% 0.062 238);
+  --sea-deep: oklch(20.5% 0.052 242);
+  --sea-abyss: oklch(19% 0.052 242);
+  --sea-bed: oklch(15.5% 0.04 245);
+
+  --ink: oklch(22% 0.05 240);
+  --ink-soft: oklch(36% 0.055 238);
+  --foam: oklch(96% 0.012 215);
+  --foam-soft: oklch(83% 0.03 222);
+  --line: oklch(58% 0.05 230 / 0.45);
+
+  --brass: oklch(80% 0.125 82);
+  --brass-bright: oklch(88% 0.12 88);
+  --brass-dark: oklch(60% 0.105 70);
+  --red-lead: oklch(50% 0.155 32);
+  --red-bright: oklch(74% 0.14 35);
+
+  --font-hull: "Archivo", "Arial Narrow", sans-serif;
+  --font-gauge: "Martian Mono", ui-monospace, monospace;
+
+  --space-xs: 0.5rem;
+  --space-sm: 0.75rem;
+  --space-md: 1rem;
+  --space-lg: 1.5rem;
+  --space-xl: 2.5rem;
+  --space-2xl: 4rem;
+  --space-3xl: 6rem;
+  --space-4xl: 9rem;
+
+  --text-sm: 0.875rem;
+  --text-md: 1.125rem;
+  --text-lg: 1.375rem;
+  --text-xl: clamp(1.75rem, 1.3rem + 1.6vw, 2.5rem);
+  --text-2xl: clamp(2.25rem, 1.4rem + 3.4vw, 4rem);
+
+  --radius: 4px;
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --ease-in-out: cubic-bezier(0.6, 0, 0.3, 1);
+}

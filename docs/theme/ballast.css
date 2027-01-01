@@ -1,0 +1,95 @@
+/* The launch site's palette (site/css/tokens.css) on mdBook's variables. "Light" is above the
+   waterline and "Navy" below it; the sidebar is under water in both. */
+.light, .navy, html:not(.js) {
+  --sidebar-bg: oklch(26% 0.062 238);
+  --sidebar-fg: oklch(90% 0.02 220);
+  --sidebar-non-existant: oklch(65% 0.03 225);
+  --sidebar-active: oklch(88% 0.12 88);
+  --sidebar-spacer: oklch(58% 0.05 230 / 0.45);
+  --sidebar-header-border-color: oklch(80% 0.125 82);
+}
+.light, html:not(.js) {
+  --bg: oklch(98.5% 0.008 220);
+  --fg: oklch(24% 0.045 240);
+  --links: oklch(44% 0.1 232);
+  --icons: oklch(48% 0.04 235);
+  --icons-hover: oklch(24% 0.045 240);
+  --inline-code-color: oklch(30% 0.07 236);
+  --quote-bg: oklch(95% 0.028 88);
+  --quote-border: oklch(80% 0.125 82);
+  --table-border-color: oklch(88% 0.02 225);
+  --table-header-bg: oklch(93% 0.02 225);
+  --table-alternate-bg: transparent;
+  --theme-popup-bg: oklch(98.5% 0.008 220);
+  --theme-popup-border: oklch(80% 0.03 225);
+  --theme-hover: oklch(92% 0.025 225);
+  --searchbar-bg: oklch(100% 0 0);
+  --searchbar-fg: oklch(24% 0.045 240);
+  --searchresults-li-bg: oklch(93% 0.03 225);
+  --search-mark-bg: oklch(88% 0.12 88);
+  --code-bg: oklch(94.5% 0.016 222);
+}
+.navy {
+  --bg: oklch(20.5% 0.052 242);
+  --fg: oklch(91% 0.018 218);
+  --links: oklch(85% 0.115 86);
+  --icons: oklch(72% 0.04 225);
+  --icons-hover: oklch(96% 0.012 215);
+  --inline-code-color: oklch(93% 0.03 215);
+  --quote-bg: oklch(26% 0.062 238);
+  --quote-border: oklch(80% 0.125 82);
+  --table-border-color: oklch(36% 0.055 236);
+  --table-header-bg: oklch(28% 0.062 238);
+  --table-alternate-bg: transparent;
+  --theme-popup-bg: oklch(26% 0.062 238);
+  --theme-popup-border: oklch(44% 0.06 234);
+  --theme-hover: oklch(34% 0.078 234);
+  --searchbar-bg: oklch(26% 0.062 238);
+  --searchbar-fg: oklch(96% 0.012 215);
+  --searchresults-li-bg: oklch(30% 0.07 236);
+  --search-mark-bg: oklch(80% 0.125 82);
+  --code-bg: oklch(26% 0.062 238);
+}
+
+:root { --content-max-width: 780px; }
+html { font-family: "Archivo", "Arial Narrow", sans-serif; }
+.content main { font-size: 1.7rem; line-height: 1.65; }
+.content main :is(h1, h2, h3, h4) { font-weight: 800; font-stretch: 120%; line-height: 1.15; letter-spacing: -0.01em; text-wrap: balance; }
+.content main h1 { margin-block: 2.4rem; font-size: clamp(3.2rem, 2.4rem + 2vw, 4.4rem); font-weight: 900; }
+.content main h2 { margin-block: 5.6rem 1.4rem; font-size: 2.6rem; }
+.content main h3 { margin-block: 3.6rem 1.2rem; font-size: 2rem; }
+.content main a { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+.content main :is(h1, h2, h3, h4) a { text-decoration: none; }
+.menu-title { font-weight: 800; font-stretch: 122%; letter-spacing: 0; }
+.sidebar { font-size: 1.55rem; }
+.sidebar .chapter-item a.active { font-weight: 700; }
+
+.content main pre { border-radius: 4px; }
+.content main :is(pre > code, :not(pre) > code).hljs, .content main :not(pre) > code { background: var(--code-bg); }
+.content main pre > code { padding: 1.4rem 1.6rem; border-radius: 4px; line-height: 1.5; }
+.content main blockquote { padding: 1.2rem 2rem; border-radius: 4px; border-block: 0; }
+
+/* Red stays reserved for failure, so configuration keys get the links' blue. */
+.light .hljs :is(.hljs-attr, .hljs-section, .hljs-attribute, .hljs-keyword, .hljs-built_in) { color: oklch(44% 0.1 232); }
+.light .hljs :is(.hljs-string, .hljs-number, .hljs-literal) { color: oklch(46% 0.09 65); }
+.light .hljs .hljs-comment { color: oklch(48% 0.03 235); }
+.navy .hljs :is(.hljs-attr, .hljs-section, .hljs-attribute, .hljs-keyword, .hljs-built_in) { color: oklch(82% 0.07 222); }
+.navy .hljs :is(.hljs-string, .hljs-number, .hljs-literal) { color: oklch(86% 0.1 86); }
+.navy .hljs .hljs-comment { color: oklch(74% 0.03 222); }
+
+/* Tables use the full measure. */
+.content main table { width: 100%; margin: 2.4rem 0; font-size: 1.55rem; line-height: 1.5; }
+.content main table :is(th, td) { padding: 0.9rem 1.2rem; border: 0; border-bottom: 1px solid var(--table-border-color); vertical-align: top; }
+.content main table th { font-weight: 700; text-align: left; }
+.content main table td > code { white-space: nowrap; }
+@media (max-width: 40rem) {
+  /* Each row becomes a small block: the name and its short value on one line, the text below. */
+  .content main table, .content main tbody { display: block; }
+  .content main thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .content main tr { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.3rem 1.2rem; padding-block: 1.2rem; border-bottom: 1px solid var(--table-border-color); }
+  .content main table td { padding: 0; border: 0; text-align: left !important; }
+  .content main table td:is(:nth-child(3), :last-child) { flex-basis: 100%; }
+  .content main table td > code { white-space: normal; overflow-wrap: anywhere; }
+  .menu-title { font-size: 1.8rem; font-stretch: 100%; }
+}
+:is(a, button, input, summary):focus-visible { outline: 2px solid var(--quote-border); outline-offset: 2px; }

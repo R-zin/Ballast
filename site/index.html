@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ballast: a load balancer that stays steady</title>
+  <meta name="description" content="An HTTP/1.1 and HTTP/2 load balancer in Rust. It sends each request to the upstream that is answering fastest and takes failing ones out within a few requests.">
+  <meta name="theme-color" content="#b9d8e8">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="ballast: steady under load">
+  <meta property="og:description" content="An HTTP/1.1 and HTTP/2 load balancer in Rust that moves traffic away from trouble.">
+  <!-- Social networks need an absolute address. The guide's build publishes this copy. -->
+  <meta property="og:image" content="https://r-zin.github.io/Ballast/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="img/mark.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/site.css">
+  <script type="module" src="js/site.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<nav class="rail" aria-label="Sections">
+  <span class="rail__marker" aria-hidden="true"></span>
+  <a href="#hull">Hull</a>
+  <a href="#request">Request</a>
+  <a href="#failover">Failover</a>
+  <a href="#limits">Load lines</a>
+  <a href="#dashboard">Dashboard</a>
+  <a href="#start">Start</a>
+</nav>
+
+<main id="main">
+  <section class="hero" id="hull">
+    <canvas class="hero__scene" id="scene" aria-hidden="true"></canvas>
+    <div class="hero__air" id="air">
+      <header class="masthead">
+        <a class="wordmark" href="#hull">
+          <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="9.5"/><path d="M1 16h30"/></svg>
+          ballast
+        </a>
+        <nav aria-label="Links">
+          <a href="https://r-zin.github.io/Ballast/">Guide</a>
+          <a href="https://github.com/R-zin/Ballast">GitHub</a>
+        </nav>
+      </header>
+      <div class="hero__copy">
+        <h1>Steady under&nbsp;load</h1>
+        <p>ballast is an HTTP load balancer written in Rust. When an upstream slows down or breaks, it
+          moves the traffic to the others before most clients notice.</p>
+      </div>
+    </div>
+    <p class="actions hero__actions">
+      <a class="button" href="#start">Run it locally</a>
+      <a class="link" href="https://r-zin.github.io/Ballast/">Read the guide</a>
+    </p>
+
+    <div class="helm" role="group" aria-label="Simulation controls">
+      <p class="helm__log" id="log">Three upstreams, one hull. Break one and watch what happens.</p>
+      <div class="helm__row">
+        <fieldset class="switch">
+          <legend>Balancing</legend>
+          <label><input type="radio" name="mode" value="ballast" checked><span>ballast</span></label>
+          <label><input type="radio" name="mode" value="round-robin"><span>Round robin</span></label>
+        </fieldset>
+        <fieldset class="tanks">
+          <legend>Upstreams: press to change</legend>
+          <button type="button" data-upstream="0"><b>9001</b> <span>healthy</span></button>
+          <button type="button" data-upstream="1"><b>9002</b> <span>healthy</span></button>
+          <button type="button" data-upstream="2"><b>9003</b> <span>healthy</span></button>
+        </fieldset>
+        <label class="traffic">Traffic
+          <input type="range" id="traffic" min="4" max="26" value="13" aria-valuetext="medium">
+        </label>
+        <dl class="gauges">
+          <div><dt>List</dt><dd id="heel">0.0°</dd></div>
+          <div><dt>Failed</dt><dd id="failed">0%</dd></div>
+        </dl>
+        <button type="button" class="pause" id="pause" aria-pressed="false">Pause</button>
+      </div>
+      <p class="helm__note">A simulation that follows ballast’s real rules, slowed down about 300 times.
+        You can also drag the hull or press a tank.</p>
+    </div>
+  </section>
+
+  <section class="request" id="request">
+    <div class="wrap">
+      <h2>What happens to a request</h2>
+      <div class="pipe">
+        <div class="pipe__line" aria-hidden="true"><i></i><b></b></div>
+        <article>
+          <h3>Admit</h3>
+          <p>A client over its rate limit gets a 429, and a server at its ceiling answers 503. Both come
+            at once, because a queue that grows during a spike only makes everyone late.</p>
+          <pre><code>[rate_limit]
+requests_per_second = 100
+burst = 200</code></pre>
+        </article>
+        <article>
+          <h3>Route</h3>
+          <p>The longest matching path picks a pool of upstreams. Slow endpoints can have a longer timeout
+            than the rest.</p>
+          <pre><code>[[routes]]
+path_prefix = "/reports"
+pool = "api"
+response_timeout_ms = 30_000</code></pre>
+        </article>
+        <article>
+          <h3>Pick</h3>
+          <p>Each upstream is scored by its recent latency times the requests it already has. The lowest
+            score wins and near-ties take turns, so a slow server is left alone even when it is idle.</p>
+          <table class="scores">
+            <caption class="visually-hidden">Example scores for three upstreams</caption>
+            <thead><tr><th scope="col">Upstream</th><th scope="col">Latency</th><th scope="col">In flight</th><th scope="col">Score</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">9001</th><td>5.2 ms</td><td>3</td><td>24.8</td></tr>
+              <tr class="is-picked"><th scope="row">9002</th><td>4.9 ms</td><td>2</td><td>17.7</td></tr>
+              <tr><th scope="row">9003</th><td>38.0 ms</td><td>0</td><td>39.0</td></tr>
+            </tbody>
+          </table>
+        </article>
+        <article>
+          <h3>Stream</h3>
+          <p>Bodies flow through in buffers of at most 64&nbsp;KiB. A client that reads slowly slows its own
+            download and nobody else’s. The outcome feeds the next pick.</p>
+          <pre><code>[limits]
+max_buffer_bytes = 65_536</code></pre>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="failover" id="failover">
+    <div class="wrap">
+      <h2>96,994&nbsp;requests. 42&nbsp;failed.</h2>
+      <p class="lede">This one is a recording. Traffic rose tenfold to 5,000 requests per second. Then one
+        upstream started returning errors, and a second stopped answering. Health checks kept passing for
+        both, so everything depended on the circuit breakers.</p>
+      <figure class="recording" id="recording">
+        <div class="recording__bar">
+          <button type="button" class="button button--quiet" id="replay">Replay</button>
+          <output id="reading" for="scrub"></output>
+        </div>
+        <div class="recording__plot" id="plot"></div>
+        <input type="range" id="scrub" min="0" max="63" value="63" aria-label="Moment in the recording">
+        <figcaption>Requests per second to each upstream. ballast, the load generator and the upstreams
+          shared one 4-vCPU cloud VM. Rerun it with <code>PEAK=5000 benches/run.sh --only spike_failover</code>.</figcaption>
+        <details><summary>Show the numbers as a table</summary><div class="scroller" id="numbers" tabindex="0" role="region" aria-label="Recording as a table"></div></details>
+      </figure>
+    </div>
+  </section>
+
+  <section class="limits" id="limits">
+    <div class="wrap limits__grid">
+      <div>
+        <h2>Every load has a line</h2>
+        <p>Ships carry a mark on the hull that shows how deep they may sit. Load past it and you stay
+          in port. ballast has such a line for everything that can grow with traffic.</p>
+        <p>Measured, not estimated: an idle connection costs 13.6&nbsp;KiB. A thousand clients that each asked for
+          64&nbsp;MiB and never read it cost 259&nbsp;KiB apiece.</p>
+      </div>
+      <div class="plimsoll" id="plimsoll">
+        <svg viewBox="0 0 420 420" aria-hidden="true">
+          <defs><clipPath id="disc"><circle cx="150" cy="210" r="118"/></clipPath></defs>
+          <g clip-path="url(#disc)"><path class="plimsoll__water" d="M-120 0q30 -14 60 0t60 0t60 0t60 0t60 0t60 0t60 0t60 0V300H-120Z"/></g>
+          <circle class="plimsoll__ring" cx="150" cy="210" r="118"/>
+          <path class="plimsoll__ring" d="M4 210H296"/>
+          <path class="plimsoll__stem" d="M330 90V330"/>
+          <g class="plimsoll__lines">
+            <path data-line="0" d="M330 90h76"/><path data-line="1" d="M330 150h76"/><path data-line="2" d="M330 210h76"/><path data-line="3" d="M330 270h76"/><path data-line="4" d="M330 330h76"/>
+          </g>
+        </svg>
+      </div>
+      <div class="scroller" tabindex="0" role="region" aria-label="Limits">
+        <table class="lines">
+          <thead><tr><th scope="col">What can pile up</th><th scope="col">Default line</th><th scope="col">Past it</th></tr></thead>
+          <tbody>
+            <tr data-line="0"><th scope="row">Client connections</th><td>10,000</td><td>wait in the kernel’s backlog</td></tr>
+            <tr data-line="1"><th scope="row">Requests in flight</th><td>4,096</td><td>get a 503 at once</td></tr>
+            <tr data-line="2"><th scope="row">Buffered bytes, per direction</th><td>64 KiB</td><td>reading pauses</td></tr>
+            <tr data-line="3"><th scope="row">Streams per HTTP/2 connection</th><td>128</td><td>the client has to wait</td></tr>
+            <tr data-line="4"><th scope="row">Idle connections per upstream</th><td>128</td><td>are closed</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="dashboard" id="dashboard">
+    <div class="wrap">
+      <h2>The bridge is built in</h2>
+      <p class="lede">A live dashboard ships inside the binary, on its own port. The same numbers are there
+        for Prometheus, and as JSON.</p>
+      <figure>
+        <img src="img/dashboard.webp" width="1600" height="1000" loading="lazy" alt="The ballast dashboard: 1,353 requests per second, p99 latency 31 ms, and a card for each upstream. The card for 127.0.0.1:9003 reads “Down: circuit open”.">
+        <figcaption>Captured a few seconds after a simulated upstream started failing.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section class="start" id="start">
+    <div class="wrap">
+      <h2>Cast off</h2>
+      <p class="lede">You need Rust 1.88 or newer. The fake upstreams come with the code.</p>
+      <ol class="steps">
+        <li><p>Get the code.</p>
+          <div class="command"><code>git clone https://github.com/R-zin/Ballast &amp;&amp; cd Ballast</code><button type="button" data-copy>Copy</button></div></li>
+        <li><p>Start five fake upstreams.</p>
+          <div class="command"><code>cargo run --release --example mock_upstream</code><button type="button" data-copy>Copy</button></div></li>
+        <li><p>In a second terminal, start ballast. The dashboard is at <a href="http://127.0.0.1:9090/">127.0.0.1:9090</a>.</p>
+          <div class="command"><code>cargo run --release -- --config ballast.toml</code><button type="button" data-copy>Copy</button></div></li>
+        <li><p>In a third, send a minute of traffic.</p>
+          <div class="command"><code>for i in $(seq 60); do curl -sZ --parallel-max 20 -o /dev/null "localhost:8080/?[1-80]"; sleep 1; done</code><button type="button" data-copy>Copy</button></div></li>
+        <li><p>While that runs, break an upstream from a fourth, and watch the traffic leave it on the dashboard.</p>
+          <div class="command"><code>curl -X POST localhost:9003/_mock/error</code><button type="button" data-copy>Copy</button></div></li>
+      </ol>
+      <p class="actions">
+        <a class="button" href="https://r-zin.github.io/Ballast/">Read the guide</a>
+        <a class="link" href="https://github.com/R-zin/Ballast">Browse the source</a>
+      </p>
+    </div>
+  </section>
+</main>
+
+<footer class="bed">
+  <svg class="bed__floor" viewBox="0 0 1440 160" preserveAspectRatio="none" aria-hidden="true"><path d="M0 90C180 40 300 120 480 96S780 30 960 74s300 50 480 6V160H0Z"/></svg>
+  <div class="wrap bed__row">
+    <p>Weight in the right place keeps a ship upright.</p>
+    <nav aria-label="More">
+      <a href="https://r-zin.github.io/Ballast/configuration.html">Configuration</a>
+      <a href="https://r-zin.github.io/Ballast/architecture.html">Architecture</a>
+      <a href="https://github.com/R-zin/Ballast/tree/main/benches">Benchmarks</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>
