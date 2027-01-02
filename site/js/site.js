@@ -1,5 +1,6 @@
 import { Hull } from './hull.js';
 import { recordingChart } from './recording-chart.js';
+import { trials } from './trials.js';
 
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
@@ -56,7 +57,7 @@ function describe({ upstreams, adaptive }) {
   const probing = broken.filter(({ circuit }) => circuit === 'half-open');
   if (shut.length) return `${list(shut)} failed five times in a row, so ballast shut it off.`;
   if (probing.length) return `ballast sends ${list(probing)} a request or two, to see if it has recovered.`;
-  if (broken.length) return `${list(broken)} is returning errors.`;
+  if (broken.length) return `${list(broken)} returns errors. ballast tries those requests again on another upstream.`;
   if (slow.length === 3) return 'All three are slow. There is nowhere faster to go.';
   if (slow.length) return `${list(slow)} got slow. New requests go to the faster upstreams.`;
   if (upstreams.some(({ circuit }) => circuit !== 'closed')) return 'It works again. ballast tests it before trusting it.';
@@ -186,6 +187,7 @@ if (!reducedMotion) {
 /* --------------------------------------------------------------- the details */
 
 recordingChart({ plot: $('#plot'), scrub: $('#scrub'), reading: $('#reading'), replay: $('#replay'), numbers: $('#numbers'), reducedMotion });
+trials({ section: $('#trials'), reducedMotion });
 
 const lines = $$('[data-line]');
 lines.filter((node) => node.matches('tr')).forEach((row) => {

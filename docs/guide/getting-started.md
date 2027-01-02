@@ -72,14 +72,19 @@ server answer every request with an error:
 curl -X POST localhost:9003/_mock/error
 ```
 
-Two things happen to 9003, one after the other:
+Two things happen:
 
-1. **Its share of the traffic drops to almost nothing at once.** A failure counts as a very slow
-   response, so the balancer prefers the other two. When we tried this, four requests failed.
-2. **About 15 seconds later, its card says "Down: circuit open".** Now and then ballast still tried
-   the server, and the fifth failure in a row opened its circuit.
+1. **No client sees an error.** ballast tries the failed request again on another server. Only
+   `curl -s localhost:9090/metrics | grep retries` shows that it happened.
+2. **The share of 9003 drops to almost nothing at once.** A failure counts as a very slow response, so
+   the balancer prefers the other two. After that, 9003 gets one request about every 18 seconds, in case it
+   works again.
 
-Its health check passes the whole time, so health checks alone would have noticed nothing.
+Five failures in a row open the server's circuit: its card then says "Down: circuit open", and it gets
+no traffic for ten seconds at a time. With this little traffic that takes more than a minute. At
+thousands of requests per second it takes a fraction of a second.
+
+The health check of 9003 passes the whole time, so health checks alone would have noticed nothing.
 
 ## Repair it
 
@@ -87,8 +92,8 @@ Its health check passes the whole time, so health checks alone would have notice
 curl -X POST localhost:9003/_mock/ok
 ```
 
-Within ten seconds ballast sends the server two test requests. Both succeed, the circuit closes, and
-9003 gets its share again.
+The next request that reaches the server succeeds, and its share climbs back over the following minute.
+If its circuit had opened, two test requests have to succeed first, and then it gets its full share at once.
 
 The simulated servers have two more ways to fail. `hang` makes one stop answering, and `down` makes it
 refuse connections:
@@ -106,7 +111,7 @@ balancer = "round_robin"
 ```
 
 After a few seconds, ballast logs `config reloaded`. Now break 9003 again. With round robin it keeps
-its full share until five failures in a row open the circuit.
+its full share until five failures in a row open the circuit, which takes about a second.
 
 ## Next
 

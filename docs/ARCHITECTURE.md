@@ -347,8 +347,8 @@ Everything that can grow with traffic has a cap and a defined behaviour at the c
 **Estimate with the sample config.** A request holds up to 4 buffers (read and write, on each
 side): `4096 × 4 × 64 KiB = 1 GiB`. Connections that are still sending headers hold up to
 `10,000 × 64 KiB ≈ 625 MiB`. So a hostile worst case is about 1.6 GiB plus small per-task overhead,
-while idle connections cost far less. Measured over HTTP/1.1: 13.6 KiB for each of 5,000 silent
-connections, and 259 KiB for each of 1,000 clients that asked for 64 MiB and never read it, which is
+while idle connections cost far less. Measured over HTTP/1.1: 16.6 KiB for each of 5,000 silent
+connections, and 260 KiB for each of 1,000 clients that asked for 64 MiB and never read it, which is
 the 4 buffers plus the connection itself. hyper's HTTP/2 defaults (1 MiB server and 2 MiB client stream
 windows) would allow many times more, which is why ballast sets every one explicitly.
 

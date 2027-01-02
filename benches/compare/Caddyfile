@@ -1,0 +1,35 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+	log {
+		level PANIC
+	}
+}
+
+http://127.0.0.1:18080 {
+	reverse_proxy 127.0.0.1:19001 127.0.0.1:19002 127.0.0.1:19003 {
+		lb_policy least_conn
+		lb_retries 2
+		lb_retry_match {
+			method GET
+		}
+		lb_retry_match {
+			method GET
+			expression `{rp.status_code} >= 500`
+		}
+		health_uri /health
+		health_interval 500ms
+		health_timeout 400ms
+		health_fails 2
+		health_passes 2
+		fail_duration 2s
+		max_fails 5
+		unhealthy_status 5xx
+		transport http {
+			dial_timeout 500ms
+			response_header_timeout 500ms
+			keepalive_idle_conns_per_host 256
+		}
+	}
+}

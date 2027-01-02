@@ -26,6 +26,7 @@
   <a href="#hull">Hull</a>
   <a href="#request">Request</a>
   <a href="#failover">Failover</a>
+  <a href="#trials">Sea trials</a>
   <a href="#limits">Load lines</a>
   <a href="#dashboard">Dashboard</a>
   <a href="#start">Start</a>
@@ -121,6 +122,15 @@ response_timeout_ms = 30_000</code></pre>
           </table>
         </article>
         <article>
+          <h3>Retry</h3>
+          <p>If that upstream answers with an error, times out or cannot be reached, another one gets the
+            request, and the client sees only the second answer. A request with a body, or one that is not safe
+            to repeat, is sent only once.</p>
+          <pre><code>[[pools]]
+name = "api"
+max_retries = 1</code></pre>
+        </article>
+        <article>
           <h3>Stream</h3>
           <p>Bodies flow through in buffers of at most 64&nbsp;KiB. A client that reads slowly slows its own
             download and nobody else’s. The outcome feeds the next pick.</p>
@@ -133,10 +143,11 @@ max_buffer_bytes = 65_536</code></pre>
 
   <section class="failover" id="failover">
     <div class="wrap">
-      <h2>96,994&nbsp;requests. 42&nbsp;failed.</h2>
+      <h2>96,994&nbsp;requests. None&nbsp;failed.</h2>
       <p class="lede">This one is a recording. Traffic rose tenfold to 5,000 requests per second. Then one
-        upstream started returning errors, and a second stopped answering. Health checks kept passing for
-        both, so everything depended on the circuit breakers.</p>
+        upstream started returning errors, and a second stopped answering. ballast tried 45&nbsp;requests again
+        on another upstream, and its circuit breakers shut off both, although their health checks kept
+        passing.</p>
       <figure class="recording" id="recording">
         <div class="recording__bar">
           <button type="button" class="button button--quiet" id="replay">Replay</button>
@@ -151,14 +162,63 @@ max_buffer_bytes = 65_536</code></pre>
     </div>
   </section>
 
+  <section class="trials" id="trials">
+    <div class="wrap">
+      <h2>Sea trials</h2>
+      <p class="lede">Six proxies, one CPU core each, the same load. HAProxy and nginx get more out of that core. When one
+        upstream turns slow, ballast keeps its p99 at 10&nbsp;ms. Theirs rises to 107&nbsp;ms.</p>
+      <div class="trials__charts">
+        <div>
+          <h3>Flat out on one core</h3>
+          <p>Requests per second. Longer is better.</p>
+          <ol class="bars" data-key="rps" data-most="60000"></ol>
+        </div>
+        <div>
+          <h3>One upstream turns slow</h3>
+          <p>How long the slowest 1% of requests wait (p99). Shorter is better.</p>
+          <ol class="bars" data-key="slow" data-most="110" data-unit=" ms"></ol>
+        </div>
+      </div>
+      <div class="scroller" tabindex="0" role="region" aria-label="All results">
+        <table>
+          <thead>
+            <tr><th scope="col" rowspan="2">Proxy</th><th scope="colgroup" colspan="3">Flat out</th><th scope="colgroup" colspan="4">p99 in ms, with the upstreams</th></tr>
+            <tr><th scope="col">Requests/s</th><th scope="col">CPU each</th><th scope="col">Memory</th><th scope="col">all healthy</th><th scope="col">one slow</th><th scope="col">one failing</th><th scope="col">one hanging</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">HAProxy</th><td data-key="rps">56,800</td><td data-key="cpu">18 µs</td><td data-key="memory">15 MiB</td><td data-key="healthy">7.6</td><td data-key="slow">107</td><td data-key="failing">7.6</td><td data-key="hanging">7.6</td></tr>
+            <tr><th scope="row">nginx</th><td data-key="rps">48,600</td><td data-key="cpu">20 µs</td><td data-key="memory">12 MiB</td><td data-key="healthy">7.6</td><td data-key="slow">107</td><td data-key="failing">7.5</td><td data-key="hanging">7.5</td></tr>
+            <tr class="is-ballast"><th scope="row">ballast</th><td data-key="rps">46,900</td><td data-key="cpu">21 µs</td><td data-key="memory">12 MiB</td><td data-key="healthy">7.5</td><td data-key="slow">10.2</td><td data-key="failing">7.7</td><td data-key="hanging">7.6</td></tr>
+            <tr><th scope="row">Envoy</th><td data-key="rps">20,000</td><td data-key="cpu">50 µs</td><td data-key="memory">73 MiB</td><td data-key="healthy">8.3</td><td data-key="slow">107</td><td data-key="failing">8.9</td><td data-key="hanging">506</td></tr>
+            <tr><th scope="row">Traefik</th><td data-key="rps">11,700</td><td data-key="cpu">85 µs</td><td data-key="memory">155 MiB</td><td data-key="healthy">17.1</td><td data-key="slow">21.8</td><td data-key="failing">17.3</td><td data-key="hanging">21.7</td></tr>
+            <tr><th scope="row">Caddy</th><td data-key="rps">10,400</td><td data-key="cpu">96 µs</td><td data-key="memory">68 MiB</td><td data-key="healthy">14.6</td><td data-key="slow">108</td><td data-key="failing">14.9</td><td data-key="hanging">16.1</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="trials__notes">
+        <p>Here nginx, HAProxy, Envoy and Caddy send each request to the upstream with the fewest open ones,
+          so the slow one keeps getting a share. ballast and Traefik also look at how long each upstream takes.
+          All six tried failed requests again elsewhere, so at most 3 failures in 30,000 requests reached a
+          client.</p>
+        <p>Measured on 2 January 2027 on a cloud VM with four cores (Intel Xeon, 2.1&nbsp;GHz): one for the proxy,
+          one for the upstreams, two for the load generator. Tiny responses over plain HTTP/1.1, medians of three
+          rounds. nginx 1.31.11, HAProxy 3.5.0, Envoy 1.40.2, Traefik 3.8.3, Caddy 2.11.9. The configurations
+          are ours, so an expert may get more out of the others.</p>
+        <p>Run it yourself with <code>benches/compare/run.py</code>. The repository has all
+          <a class="link" href="https://github.com/R-zin/Ballast/tree/main/benches/compare">configurations</a> and
+          <a class="link" href="https://github.com/R-zin/Ballast/blob/main/benches/compare/results.json">every measurement</a>.</p>
+      </div>
+    </div>
+  </section>
+
   <section class="limits" id="limits">
     <div class="wrap limits__grid">
       <div>
         <h2>Every load has a line</h2>
         <p>Ships carry a mark on the hull that shows how deep they may sit. Load past it and you stay
           in port. ballast has such a line for everything that can grow with traffic.</p>
-        <p>Measured, not estimated: an idle connection costs 13.6&nbsp;KiB. A thousand clients that each asked for
-          64&nbsp;MiB and never read it cost 259&nbsp;KiB apiece.</p>
+        <p>Measured, not estimated: an idle connection costs 16.6&nbsp;KiB. A thousand clients that each asked for
+          64&nbsp;MiB and never read it cost 260&nbsp;KiB apiece.</p>
       </div>
       <div class="plimsoll" id="plimsoll">
         <svg viewBox="0 0 420 420" aria-hidden="true">
