@@ -4,31 +4,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hyper::http::uri::Authority;
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioTimer};
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::balancer::LatencyEwma;
+use crate::client::{Client, ClientSettings};
 use crate::config::{CircuitBreakerConfig, LimitsConfig, PoolConfig, Protocol};
 use crate::health::HealthState;
 use crate::metrics::UpstreamMetrics;
 use crate::middleware::circuit_breaker::{CircuitBreaker, CircuitState, Permit};
-use crate::proxy::RequestBody;
+use crate::shutdown_requested;
+use crate::state::AppState;
 use crate::sync::InFlight;
-
-/// Shorter than the 60-75 s at which common servers close idle connections, so ballast usually
-/// closes first and does not race a request against the upstream's FIN.
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
-
-/// The settings a client is built from. A reload that leaves these alone keeps the client, and
-/// with it the warm connections.
-#[derive(Debug, Clone, PartialEq)]
-struct ClientSettings {
-    protocol: Protocol,
-    connect_timeout: Duration,
-    max_idle_connections: usize,
-}
 
 /// A single backend server within a pool.
 #[derive(Debug)]
@@ -52,7 +39,7 @@ pub struct Upstream {
     circuit: Arc<CircuitBreaker>,
     circuit_config: Option<CircuitBreakerConfig>,
     settings: ClientSettings,
-    client: Client<HttpConnector, RequestBody>,
+    client: Client,
 }
 
 /// Leave to send one request to an upstream. Hand it back through [`Upstream::succeeded`] or
@@ -82,9 +69,8 @@ impl Upstream {
             max_idle_connections: pool.max_idle_connections,
         };
         let client = match previous {
-            // `Client` is a handle; the clone shares the connection pool.
             Some(p) if p.settings == settings => p.client.clone(),
-            _ => build_client(&settings, limits),
+            _ => Client::new(address.clone(), &settings, limits),
         };
         Self {
             pool: pool.name.clone(),
@@ -190,47 +176,23 @@ impl Upstream {
         self.latency.record(penalty, now, self.latency_decay);
     }
 
-    /// The pooled HTTP client. One per upstream, so its internal mutex is only ever contended
-    /// by requests to the same server.
-    pub fn client(&self) -> &Client<HttpConnector, RequestBody> {
+    /// Sends requests to this upstream.
+    pub fn client(&self) -> &Client {
         &self.client
     }
 }
 
-fn build_client(
-    settings: &ClientSettings,
-    limits: &LimitsConfig,
-) -> Client<HttpConnector, RequestBody> {
-    let mut connector = HttpConnector::new();
-    connector.set_connect_timeout(Some(settings.connect_timeout));
-    connector.set_nodelay(true);
-
-    let buffer = limits.max_buffer_bytes;
-    let mut builder = Client::builder(TokioExecutor::new());
-    builder
-        .timer(TokioTimer::new())
-        .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .pool_max_idle_per_host(settings.max_idle_connections);
-    // Every buffer is set explicitly: hyper's client defaults allow 2 MiB per stream.
-    match settings.protocol {
-        Protocol::Http1 => builder.http1_max_buf_size(buffer as usize),
-        Protocol::Http2 => builder
-            .http2_only(true)
-            .http2_initial_stream_window_size(buffer)
-            // All requests to this upstream share one connection, so its window must not be
-            // the per-client one: a single stalled client would block everybody else.
-            .http2_initial_connection_window_size(h2_upstream_window(limits))
-            .http2_max_send_buf_size(buffer as usize),
-    };
-    builder.build(connector)
-}
-
-/// Room for every admitted request to fill its stream window at once.
-fn h2_upstream_window(limits: &LimitsConfig) -> u32 {
-    const MAX: u32 = (1 << 31) - 1;
-    limits
-        .max_buffer_bytes
-        .saturating_mul(limits.max_in_flight_requests)
-        .min(MAX)
+/// Tidies up the connection pools until shutdown.
+pub async fn sweep_forever(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) {
+    const PAUSE: Duration = Duration::from_secs(5);
+    loop {
+        tokio::select! {
+            () = shutdown_requested(&mut shutdown) => return,
+            () = tokio::time::sleep(PAUSE) => {
+                for (_, _, upstream) in state.upstreams() {
+                    upstream.client.sweep();
+                }
+            }
+        }
+    }
 }

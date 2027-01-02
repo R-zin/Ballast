@@ -53,6 +53,7 @@ struct Route {
 #[derive(Debug)]
 struct Pool {
     name: String,
+    max_retries: u32,
     balancer: Balancer,
     upstreams: Vec<Arc<Upstream>>,
 }
@@ -66,6 +67,8 @@ pub struct Target {
     pub admitted: Admitted,
     /// Deadline for its response headers.
     pub response_timeout: Duration,
+    /// How often the request may be retried, if it is one that can be.
+    pub max_retries: u32,
 }
 
 impl AppState {
@@ -83,22 +86,23 @@ impl AppState {
         }
     }
 
-    /// Routes a path and picks an upstream.
+    /// Routes a path and picks an upstream other than those already `tried`.
     ///
     /// Synchronous by design. The `ArcSwap` guard lives only inside this function, so it is never
     /// held across an `.await`, and a slow request does not keep an outdated snapshot alive.
-    pub fn select(&self, path: &str) -> Result<Target, ProxyError> {
+    pub fn select(&self, path: &str, tried: &[Arc<Upstream>]) -> Result<Target, ProxyError> {
         let snapshot = self.snapshot.load();
         let route = snapshot
             .routes
             .iter()
             .find(|r| prefix_matches(&r.prefix, path))
             .ok_or(ProxyError::NoRoute)?;
-        let (upstream, admitted) = route.pool.select(millis())?;
+        let (upstream, admitted) = route.pool.select(tried, millis())?;
         Ok(Target {
             upstream: Arc::clone(upstream),
             admitted,
             response_timeout: route.response_timeout,
+            max_retries: route.pool.max_retries,
         })
     }
 
@@ -177,19 +181,26 @@ impl AppState {
 }
 
 impl Pool {
-    fn select(&self, now: u32) -> Result<(&Arc<Upstream>, Admitted), ProxyError> {
+    fn select(
+        &self,
+        tried: &[Arc<Upstream>],
+        now: u32,
+    ) -> Result<(&Arc<Upstream>, Admitted), ProxyError> {
         // Circuits due for a probe go first, past the balancer. Its scores remember the failures
         // that opened the circuit, so EWMA would not pick such an upstream until long after it has
-        // recovered. The detour is limited to `half_open_probes` requests at a time.
-        for upstream in &self.upstreams {
-            if let Some(admitted) = upstream.admit_probe(now) {
-                return Ok((upstream, admitted));
+        // recovered. The detour is limited to `half_open_probes` requests at a time, and a retry
+        // does not take it: that request has met one failing upstream already.
+        if tried.is_empty() {
+            for upstream in &self.upstreams {
+                if let Some(admitted) = upstream.admit_probe(now) {
+                    return Ok((upstream, admitted));
+                }
             }
         }
         // `admit` fails only if the circuit opened after `pick` looked at it, and then `pick` will
         // not return it again, so one attempt per upstream suffices.
         for _ in &self.upstreams {
-            let Some(upstream) = self.balancer.pick(&self.upstreams, now) else {
+            let Some(upstream) = self.balancer.pick(&self.upstreams, tried, now) else {
                 break;
             };
             if let Some(admitted) = upstream.admit() {
@@ -211,7 +222,7 @@ impl Snapshot {
             .iter()
             .map(|pool| {
                 let old = previous.and_then(|p| p.pools.iter().find(|o| o.name == pool.name));
-                let upstreams = pool
+                let upstreams: Vec<_> = pool
                     .upstreams
                     .iter()
                     .map(|address| {
@@ -227,6 +238,10 @@ impl Snapshot {
                     .collect();
                 Arc::new(Pool {
                     name: pool.name.clone(),
+                    // Every try goes to a different upstream, so there can be no more than that.
+                    max_retries: pool
+                        .max_retries
+                        .min((upstreams.len() as u32).saturating_sub(1)),
                     balancer: Balancer::new(pool.balancer),
                     upstreams,
                 })
@@ -303,7 +318,7 @@ mod tests {
     #[tokio::test]
     async fn most_specific_route_wins_regardless_of_file_order() {
         let state = AppState::new(config("", r#""h:1""#));
-        let timeout = |path| state.select(path).unwrap().response_timeout;
+        let timeout = |path| state.select(path, &[]).unwrap().response_timeout;
         assert_eq!(timeout("/slow/x"), Duration::from_secs(9));
         assert_eq!(timeout("/other"), Duration::from_secs(5));
     }
@@ -311,11 +326,11 @@ mod tests {
     #[tokio::test]
     async fn reload_keeps_live_counts_of_surviving_upstreams() {
         let state = AppState::new(config("", r#""h:1""#));
-        let guard = state.select("/").unwrap().upstream.in_flight.enter();
+        let guard = state.select("/", &[]).unwrap().upstream.in_flight.enter();
 
         // Even a change that forces a new client must not lose the count.
         state.reload(config("connect_timeout_ms = 7", r#""h:1""#));
-        let upstream = state.select("/").unwrap().upstream;
+        let upstream = state.select("/", &[]).unwrap().upstream;
         assert_eq!(upstream.in_flight.get(), 1);
         drop(guard);
         assert_eq!(upstream.in_flight.get(), 0);
@@ -327,7 +342,7 @@ mod tests {
         let mut new = config("", r#""h:2""#);
         new.limits.max_connections = 1;
         assert_eq!(state.reload(new), ["[limits]"]);
-        assert_eq!(state.select("/").unwrap().upstream.address, "h:2");
+        assert_eq!(state.select("/", &[]).unwrap().upstream.address, "h:2");
         // Reported again next time, because the running value is still the old one.
         let mut new = config("", r#""h:2""#);
         new.limits.max_connections = 1;

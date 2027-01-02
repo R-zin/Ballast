@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::{Response, StatusCode};
-use hyper_util::client::legacy::Error as ClientError;
 use tokio::time::error::Elapsed;
 
+use crate::client::ClientError;
 use crate::error::ProxyError;
 use crate::metrics::Metrics;
 use crate::sync::{micros, millis};
@@ -31,14 +31,17 @@ const CLIENTS_TURN: u64 = 1;
 const CLIENT_FAILED: u64 = 2;
 const FIRST_TIME: u64 = 3;
 
-/// A request body on its way upstream.
+/// A request body on its way upstream. Most requests have none, and then there is nothing to watch.
+#[derive(Debug, Default)]
+pub struct RequestBody(Option<Watched>);
+
 #[derive(Debug)]
-pub struct RequestBody {
+struct Watched {
     inner: Incoming,
     upload: Arc<Upload>,
 }
 
-impl RequestBody {
+impl Watched {
     fn mark(&self, state: u64) {
         self.upload.store(state, Ordering::Relaxed);
     }
@@ -52,25 +55,32 @@ impl Body for RequestBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let Some(body) = &mut self.0 else {
+            return Poll::Ready(None);
+        };
         // hyper polls only when it has room to send. If the client has nothing for it, the
         // exchange is waiting on the client; if it does, the next move is the upstream's.
-        self.mark(CLIENTS_TURN);
-        let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
-        self.mark(match &frame {
+        body.mark(CLIENTS_TURN);
+        let frame = ready!(Pin::new(&mut body.inner).poll_frame(cx));
+        body.mark(match &frame {
             Some(Err(_)) => CLIENT_FAILED,
             // hyper may skip the final poll once is_end_stream() is true.
-            Some(Ok(_)) if !self.inner.is_end_stream() => UPSTREAMS_TURN,
+            Some(Ok(_)) if !body.inner.is_end_stream() => UPSTREAMS_TURN,
             Some(Ok(_)) | None => finished_now(),
         });
         Poll::Ready(frame)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.0
+            .as_ref()
+            .is_none_or(|body| body.inner.is_end_stream())
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        self.0
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), |body| body.inner.size_hint())
     }
 }
 
@@ -85,42 +95,38 @@ pub struct Exchange<'a> {
     upstream: Arc<Upstream>,
     /// Taken when the outcome is reported. Dropping it instead is neutral for the circuit breaker.
     admitted: Option<Admitted>,
-    upload: Arc<Upload>,
+    /// `None` if there is nothing to upload, which makes it the upstream's turn from the start.
+    upload: Option<Arc<Upload>>,
     /// What a failure costs the upstream's latency average.
     penalty: Duration,
-    /// When it was dispatched, in microseconds.
+    /// When it was dispatched, in microseconds but at least [`FIRST_TIME`].
     began: u64,
     settled: bool,
 }
 
 impl<'a> Exchange<'a> {
-    /// Starts an exchange and wraps its request body.
+    /// Starts an exchange and wraps its request body, `None` being an empty one.
     pub fn begin(
         metrics: &'a Metrics,
         upstream: Arc<Upstream>,
         admitted: Admitted,
-        body: Incoming,
+        body: Option<Incoming>,
         penalty: Duration,
     ) -> (Self, RequestBody) {
-        let upload = Arc::new(Upload::new(if body.is_end_stream() {
-            finished_now()
-        } else {
-            UPSTREAMS_TURN // Connecting comes first.
-        }));
+        let body = body.map(|inner| Watched {
+            inner,
+            upload: Arc::new(Upload::new(UPSTREAMS_TURN)), // Connecting comes first.
+        });
         let exchange = Self {
             metrics,
             upstream,
             admitted: Some(admitted),
-            upload: Arc::clone(&upload),
+            upload: body.as_ref().map(|body| Arc::clone(&body.upload)),
             penalty,
-            began: micros(),
+            began: finished_now(),
             settled: false,
         };
-        let body = RequestBody {
-            inner: body,
-            upload,
-        };
-        (exchange, body)
+        (exchange, RequestBody(body))
     }
 
     /// Records the outcome and names the error, if there is one.
@@ -129,7 +135,7 @@ impl<'a> Exchange<'a> {
         result: Result<Result<Response<Incoming>, ClientError>, Elapsed>,
     ) -> Result<Response<Incoming>, ProxyError> {
         self.settled = true;
-        let upload = self.upload.load(Ordering::Relaxed);
+        let upload = self.upload();
         match result {
             Ok(Ok(response)) if response.status() == StatusCode::SWITCHING_PROTOCOLS => {
                 self.failed();
@@ -139,8 +145,7 @@ impl<'a> Exchange<'a> {
                 if response.status().is_server_error() {
                     self.failed();
                 } else if let Some(admitted) = self.admitted.take() {
-                    self.count();
-                    let latency = self.waited();
+                    let latency = self.count();
                     self.upstream.succeeded(admitted, latency, millis());
                 }
                 Ok(response)
@@ -149,10 +154,9 @@ impl<'a> Exchange<'a> {
             Err(_) if upload == CLIENTS_TURN => Err(ProxyError::ClientTimeout),
             Ok(Err(error)) => {
                 self.failed();
-                Err(if error.is_connect() {
-                    ProxyError::Connect(error)
-                } else {
-                    ProxyError::Upstream(error)
+                Err(match error {
+                    ClientError::Connect(_) => ProxyError::Connect(error),
+                    ClientError::Request(_) => ProxyError::Upstream(error),
                 })
             }
             Err(_) => {
@@ -169,22 +173,30 @@ impl<'a> Exchange<'a> {
         }
     }
 
-    /// Adds this exchange to the latency histograms. Called for every outcome that is the
+    /// Adds this exchange to the latency histograms and returns [`Self::waited`]. Called for every outcome that is the
     /// upstream's doing, and only for those, so that clients cannot distort the percentiles.
     ///
     /// Without a finished upload there is no better starting point than the dispatch: the upstream
     /// refused the connection, or answered early.
-    fn count(&self) {
+    fn count(&self) -> Option<Duration> {
+        let waited = self.waited();
         let since_dispatch = || Duration::from_micros(micros().saturating_sub(self.began));
-        let latency = self.waited().unwrap_or_else(since_dispatch);
+        let latency = waited.unwrap_or_else(since_dispatch);
         self.metrics.latency.record(latency);
         self.upstream.metrics.latency.record(latency);
+        waited
+    }
+
+    fn upload(&self) -> u64 {
+        self.upload
+            .as_ref()
+            .map_or(self.began, |upload| upload.load(Ordering::Relaxed))
     }
 
     /// How long the upstream alone has kept us waiting: time since the upload ended. `None` while
     /// the upload is running, when elapsed time says more about the client's link.
     fn waited(&self) -> Option<Duration> {
-        let finished = self.upload.load(Ordering::Relaxed);
+        let finished = self.upload();
         (finished >= FIRST_TIME).then(|| Duration::from_micros(micros().saturating_sub(finished)))
     }
 }

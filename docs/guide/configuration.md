@@ -162,6 +162,7 @@ ewma_decay_ms = 10_000
 protocol = "http1"
 connect_timeout_ms = 1_000
 response_timeout_ms = 5_000
+max_retries = 1
 max_idle_connections = 128
 upstreams = ["10.0.0.11:3000", "10.0.0.12:3000", "api-3.internal:3000"]
 ```
@@ -175,6 +176,7 @@ upstreams = ["10.0.0.11:3000", "10.0.0.12:3000", "api-3.internal:3000"]
 | `protocol` | `http1` | What the upstreams speak: `http1`, or `http2` without TLS. |
 | `connect_timeout_ms` | 1,000 | How long connecting to an upstream may take. Then the client gets a 502. |
 | `response_timeout_ms` | 5,000 | How long an upstream may take to begin its response, counted from the start of the request. Then the client gets a 504. |
+| `max_retries` | 1 | On how many other upstreams to try a request that failed. 0 turns this off. See [below](#retries). |
 | `max_idle_connections` | 128 | Unused connections to keep open per upstream. |
 
 ### Choosing a balancer
@@ -189,6 +191,21 @@ With `ewma`, upstreams within 25% of the best count as equally good and take tur
 as a very slow response, so even an upstream that fails instantly is avoided.
 
 Only `ewma` reacts to failures by itself. With the other two, add a circuit breaker.
+
+### Retries
+
+If an upstream answers with a 5xx status, takes too long, or cannot be reached, ballast sends the
+request to another one. The client notices at most that it took longer.
+
+This happens only when sending a request twice does no harm: its method is `GET`, `HEAD`, `OPTIONS`,
+`TRACE`, `PUT` or `DELETE`, and it has no body. A `POST` is never repeated, since it might create a
+second order.
+
+Each try gets the full `response_timeout_ms`. With the settings above, a client can wait up to ten
+seconds before it gets a 504.
+
+> **Set `max_retries = 0`** if your service does not keep to these rules, for example if a `GET` changes
+> something.
 
 ## Health checks
 

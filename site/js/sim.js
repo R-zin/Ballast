@@ -1,6 +1,7 @@
 // A small model of ballast for the hero, with no drawing in it. The rules are the ones in
-// src/balancer/mod.rs and src/middleware/circuit_breaker.rs; the times are stretched so that people
-// can watch: a healthy response takes over a second here instead of a few milliseconds.
+// src/balancer/mod.rs, src/middleware/circuit_breaker.rs and src/proxy/handler.rs; the times are
+// stretched so that people can watch: a healthy response takes over a second here instead of a few
+// milliseconds.
 
 const TIE_BAND = 1.25;
 const DECAY = 4;
@@ -44,7 +45,7 @@ export class Sim {
       events.push(this.arrive());
     }
     for (const request of this.requests) {
-      if (request.end <= this.now) events.push(this.finish(request));
+      if (request.end <= this.now) events.push(...this.finish(request));
     }
     this.requests = this.requests.filter((request) => !request.done);
     for (const upstream of this.upstreams) {
@@ -63,12 +64,17 @@ export class Sim {
       this.failed += 1;
       return { type: 'refused' };
     }
+    return this.send(to);
+  }
+
+  // `tried` is the upstream that already failed this request, if this is its second try.
+  send(to, tried = -1) {
     const upstream = this.upstreams[to];
     if (upstream.circuit === 'half-open') upstream.probesLeft -= 1;
     upstream.inFlight += 1;
     const { seconds, ok } = RESPONSE[upstream.mode];
     const request = {
-      id: this.nextId++, to, ok, start: this.now,
+      id: this.nextId++, to, tried, ok, start: this.now,
       end: this.now + seconds * (0.7 + 0.6 * this.random()), done: false,
     };
     this.requests.push(request);
@@ -79,13 +85,17 @@ export class Sim {
     const upstream = this.upstreams[request.to];
     request.done = true;
     upstream.inFlight -= 1;
-    this.served += 1;
-    if (!request.ok) {
-      this.failed += 1;
-      upstream.recentErrors += 1;
-    }
+    if (!request.ok) upstream.recentErrors += 1;
     this.learn(upstream, request);
-    return { type: 'finished', request };
+    const events = [{ type: 'finished', request }];
+    const other = this.adaptive && !request.ok && request.tried < 0 ? this.pick(request.to) : -1;
+    if (other >= 0) {
+      events.push(this.send(other, request.to));
+    } else {
+      this.served += 1;
+      if (!request.ok) this.failed += 1;
+    }
+    return events;
   }
 
   learn(upstream, { ok, start }) {
@@ -120,13 +130,14 @@ export class Sim {
     return Math.exp((upstream.updated - this.now) / DECAY);
   }
 
-  pick() {
-    const ticket = this.ticket++;
+  // A second try goes to another upstream, never to one that is being tested, and takes no turn.
+  pick(tried = -1) {
+    const ticket = tried < 0 ? this.ticket++ : this.ticket;
     const all = this.upstreams.map((_, i) => i);
     if (!this.adaptive) return all[ticket % all.length];
     const able = all.filter((i) => {
       const { circuit, probesLeft } = this.upstreams[i];
-      return circuit === 'closed' || (circuit === 'half-open' && probesLeft > 0);
+      return i !== tried && (circuit === 'closed' || (tried < 0 && circuit === 'half-open' && probesLeft > 0));
     });
     if (!able.length) return -1;
     // Probes first: otherwise a recovering upstream might wait for its turn for a long time.

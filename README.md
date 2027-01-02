@@ -7,8 +7,9 @@ upstream that is answering fastest, takes failing ones out within a few requests
 fixed memory limits however much traffic arrives.
 
 - **Balancing:** latency-aware (EWMA latency × requests in flight), least connections, or round robin.
-- **Failure handling:** active health checks, plus a circuit breaker per upstream that also catches
-  servers whose health check still passes.
+- **Failure handling:** failed requests are tried again on another upstream if that is safe. Active
+  health checks, and a circuit breaker per upstream that also catches servers whose health check still
+  passes.
 - **Overload protection:** per-client rate limits, and caps on connections, requests and buffers.
   Excess requests get an immediate 429 or 503 instead of a place in a growing queue.
 - **Operations:** configuration reload without dropping requests, graceful shutdown, Prometheus
@@ -17,16 +18,32 @@ fixed memory limits however much traffic arrives.
 
 ## Results
 
-At 5,000 requests per second, against three upstreams that take 5 ms to respond:
+One CPU core for each proxy, with the same upstreams and the same load:
+
+| | Requests/s, one core | Memory | p99, all healthy | p99, one upstream slow |
+|:--|--:|--:|--:|--:|
+| HAProxy | 56,800 | 15 MiB | 7.6 ms | 107 ms |
+| nginx | 48,600 | 12 MiB | 7.6 ms | 107 ms |
+| **ballast** | 46,900 | 12 MiB | 7.5 ms | 10.2 ms |
+| Envoy | 20,000 | 73 MiB | 8.3 ms | 107 ms |
+| Traefik | 11,700 | 155 MiB | 17.1 ms | 21.8 ms |
+| Caddy | 10,400 | 68 MiB | 14.6 ms | 108 ms |
+
+HAProxy and nginx serve more requests per core. When one of three upstreams turns slow, ballast has the
+lowest p99, because it looks at how long each upstream takes. The
+[benchmark page](docs/guide/benchmarks.md) has the other tests, the versions and the limits of this
+comparison, and [benches/compare](benches/compare) has the configurations.
+
+ballast by itself, at 5,000 requests per second, against three upstreams that take 5 ms to respond:
 
 | | 4-vCPU cloud VM | Your machine |
 |:--|--:|--:|
-| Latency added by ballast, median | 0.22 ms | _fill in_ |
-| p99 through ballast (straight to the upstreams) | 10.1 ms (8.3 ms) | _fill in_ |
-| Errors while two of three upstreams fail in turn | 0.046% | _fill in_ |
-| p99 during those failures and a tenfold traffic spike | 8.8 ms | _fill in_ |
-| CPU time per request | 83 µs | _fill in_ |
-| Peak memory | 17 MiB | _fill in_ |
+| Latency added by ballast, median | 0.27 ms | _fill in_ |
+| p99 through ballast (straight to the upstreams) | 7.7 ms (7.5 ms) | _fill in_ |
+| Errors while two of three upstreams fail in turn | 0 of 96,990 | _fill in_ |
+| p99 during those failures and a tenfold traffic spike | 7.9 ms | _fill in_ |
+| CPU time per request | 58 µs | _fill in_ |
+| Peak memory | 16 MiB | _fill in_ |
 
 Measured with k6 2.4.0 on an Intel Xeon at 2.1 GHz. The load generator, ballast and the upstreams
 shared the four cores, so this is not a maximum: k6 ran out of CPU before ballast did. To fill in the
@@ -47,6 +64,7 @@ flowchart TB
         snapshot[("Routes and pools<br/>immutable snapshot")] -.-> route
         reload["Config reload"] -.->|swaps pointer| snapshot
         state[("Per-upstream atomics<br/>latency, in flight,<br/>health, circuit")] -.-> pick
+        forward -.->|failed: try another| pick
         forward -.->|outcome, latency| state
         health["Health checks"] -.-> state
         state -.-> admin["<b>Admin port</b><br/>dashboard, metrics"]
@@ -82,7 +100,7 @@ for i in $(seq 60); do curl -sZ --parallel-max 20 -o /dev/null "localhost:8080/?
 ```
 
 While that runs, break an upstream. Its health check keeps passing, but its share of the traffic drops
-to almost nothing after a few failures, and the fifth in a row opens its circuit:
+to almost nothing after the first failure, and no client sees an error:
 
 ```bash
 curl -X POST localhost:9003/_mock/error
@@ -125,6 +143,9 @@ benches/run.sh --out /tmp/after --base /tmp/before
 CI does this for every pull request, with both versions on the same machine. It fails if p99 or the
 error rate got worse by more than normal noise, and puts the table in the job summary.
 
+To repeat the comparison with other proxies, install them and [oha](https://github.com/hatoo/oha), then
+run `python3 benches/compare/run.py`. It needs Linux, four cores and about 20 minutes.
+
 ## Profiling
 
 [cargo-flamegraph](https://github.com/flamegraph-rs/flamegraph) shows where CPU time goes. It needs
@@ -155,8 +176,8 @@ RATE=5000 k6 run benches/baseline.js
 If `perf` is not permitted to record, run `sudo sysctl kernel.perf_event_paranoid=1` first. The
 recording, `perf.data`, can take hundreds of megabytes and is safe to delete.
 
-On the machine above, choosing a route and an upstream took 1.3% of CPU time, rewriting headers 3%,
-and recording the outcome 1.5%. Nearly all the rest was hyper, tokio and the kernel's network stack.
+On the machine above, a request took about 22 µs of CPU time at full load. The kernel's network stack
+used 14 of them, and hyper, tokio and ballast together used 8.
 
 ## Development
 

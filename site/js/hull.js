@@ -1,7 +1,7 @@
 // Draws the hero: sky, water, and a ship's cross-section whose three tanks are upstreams.
-// Every request is a brass dot. What makes the hull lean is what clients would notice: requests that
-// take too long, and errors. Work that is simply getting done weighs next to nothing, so a hull with one
-// tank shut off floats upright.
+// Every request is a brass dot. What makes the hull lean is trouble: requests that take too long, and
+// errors. Work that is simply getting done weighs next to nothing, so a hull with one tank shut off
+// floats upright.
 import { Sim } from './sim.js';
 
 const TANKS = [
@@ -16,10 +16,22 @@ const FULL = 22; // Requests that fill a tank to the brim.
 const OVERDUE_SECONDS = 2.2; // Slower than any healthy response.
 const FALL_SECONDS = 0.5;
 const PIPE_SECONDS = 0.35;
+const RETRY_SECONDS = 0.6;
 const DOT = 6;
 
 const hullPath = new Path2D('M-236 -128 L-228 20 C-226 104 -186 158 -96 164 L-14 166 L0 178 L14 166 L96 164 C186 158 226 104 228 20 L236 -128 Z');
 const holdPath = new Path2D('M-216 -112 L-210 20 C-208 92 -174 142 -92 147 L92 147 C174 142 208 92 210 20 L216 -112 Z');
+
+// The point at `t` (0 to 1) of the way along a path.
+function along(path, t) {
+  if (t >= 1) return path.at(-1);
+  const lengths = path.slice(1).map((p, i) => Math.hypot(p[0] - path[i][0], p[1] - path[i][1]));
+  let left = t * lengths.reduce((a, b) => a + b);
+  let i = 0;
+  while (i < lengths.length - 1 && left > lengths[i]) left -= lengths[i++];
+  const part = lengths[i] ? Math.min(left / lengths[i], 1) : 1;
+  return [path[i][0] + (path[i + 1][0] - path[i][0]) * part, path[i][1] + (path[i + 1][1] - path[i][1]) * part];
+}
 
 export class Hull {
   constructor(canvas, { reducedMotion, onFrame }) {
@@ -197,11 +209,15 @@ export class Hull {
       const taken = new Set([...this.dots.values()].filter((dot) => dot.to === request.to).map((dot) => dot.slot));
       let slot = 0;
       while (taken.has(slot)) slot += 1;
-      this.dots.set(request.id, { to: request.to, slot, age: 0, from: (Math.random() - 0.5) * (this.drop + 90) });
+      const dot = { to: request.to, slot, age: 0, from: (Math.random() - 0.5) * (this.drop + 90) };
+      if (request.tried >= 0) Object.assign(dot, { tried: request.tried, left: this.left });
+      this.dots.set(request.id, dot);
     } else {
       const dot = this.dots.get(request.id);
       this.dots.delete(request.id);
-      if (dot) this.fades.push({ at: this.place(dot), ok: request.ok, age: 0, life: request.ok ? 0.5 : 0.9 });
+      if (!dot) return;
+      this.left = this.place(dot); // Where a second try sets off from.
+      this.fades.push({ at: this.left, ok: request.ok, age: 0, life: request.ok ? 0.5 : 0.9 });
     }
   }
 
@@ -239,19 +255,15 @@ export class Hull {
     const { middle } = TANKS[dot.to];
     const rest = this.slots[dot.to][Math.min(dot.slot, this.slots[dot.to].length - 1)];
     if (this.reduced) return rest;
+    if (dot.left) {
+      const from = TANKS[dot.tried].middle;
+      return along([dot.left, [from, TANK_TOP], [from, -14], [middle, -14], [middle, TANK_TOP], rest], dot.age / RETRY_SECONDS);
+    }
     if (dot.age < FALL_SECONDS) {
       const t = dot.age / FALL_SECONDS;
       return [dot.from * (1 - t), DECK - 16 - this.drop * (1 - t * t)];
     }
-    const t = (dot.age - FALL_SECONDS) / PIPE_SECONDS;
-    if (t >= 1) return rest;
-    const path = [[0, DECK - 16], [0, -58], [middle, -14], [middle, TANK_TOP], rest];
-    const lengths = path.slice(1).map((p, i) => Math.hypot(p[0] - path[i][0], p[1] - path[i][1]));
-    let left = t * lengths.reduce((a, b) => a + b);
-    let i = 0;
-    while (i < lengths.length - 1 && left > lengths[i]) left -= lengths[i++];
-    const part = lengths[i] ? Math.min(left / lengths[i], 1) : 1;
-    return [path[i][0] + (path[i + 1][0] - path[i][0]) * part, path[i][1] + (path[i + 1][1] - path[i][1]) * part];
+    return along([[0, DECK - 16], [0, -58], [middle, -14], [middle, TANK_TOP], rest], (dot.age - FALL_SECONDS) / PIPE_SECONDS);
   }
 
   draw() {

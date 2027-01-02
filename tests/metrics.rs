@@ -121,7 +121,7 @@ async fn a_burst_is_counted_exactly_and_all_views_agree() {
     bad.set_failing(true);
     let top = format!("{SERVER}{ADMIN}");
     // Only /app is routed, so that other paths produce 404s.
-    let text = config(&top, "", &[good.addr, bad.addr])
+    let text = config(&top, "max_retries = 0", &[good.addr, bad.addr])
         .replace("path_prefix = \"/\"", "path_prefix = \"/app\"");
     let proxy = Proxy::start(&text).await;
 
@@ -328,7 +328,7 @@ async fn timeouts_and_refused_connections_are_timed() {
     let (slow, dead) = (Mock::start("slow").await, Mock::start("dead").await);
     slow.set_delay(60_000);
     let top = format!("{SERVER}{ADMIN}");
-    let pool = "response_timeout_ms = 300";
+    let pool = "response_timeout_ms = 300\nmax_retries = 0";
     let proxy = Proxy::start(&config(&top, pool, &[slow.addr, dead.addr])).await;
     let dead_series = format!("{{pool=\"main\",upstream=\"{}\"}}", dead.addr);
     drop(dead);

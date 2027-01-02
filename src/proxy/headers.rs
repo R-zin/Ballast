@@ -1,8 +1,8 @@
 //! Header rewriting between the two independent HTTP connections a proxy joins.
 
-use std::fmt::Write;
 use std::net::IpAddr;
 
+use hyper::body::Bytes;
 use hyper::header::{
     CONNECTION, HOST, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION,
     TE, TRANSFER_ENCODING, UPGRADE,
@@ -29,6 +29,24 @@ const HOP_BY_HOP: [HeaderName; 8] = [
     UPGRADE,
 ];
 
+/// A client's address, along with the header value that announces it: the same for every request
+/// on a connection, so it is written out once.
+#[derive(Debug)]
+pub struct ClientAddress {
+    /// The address.
+    pub ip: IpAddr,
+    header: HeaderValue,
+}
+
+impl From<IpAddr> for ClientAddress {
+    fn from(ip: IpAddr) -> Self {
+        // An address is always a valid header value. "unknown" is what RFC 7239 would say.
+        let header = HeaderValue::try_from(ip.to_canonical().to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("unknown"));
+        Self { ip, header }
+    }
+}
+
 /// Removes hop-by-hop headers, including any that `Connection` names.
 pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let named: Vec<HeaderName> = headers
@@ -49,7 +67,7 @@ pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
 pub fn prepare_request(
     headers: &mut HeaderMap,
     authority: Option<&Authority>,
-    client: IpAddr,
+    client: &ClientAddress,
     protocol: Protocol,
 ) {
     let wants_trailers = headers
@@ -61,22 +79,24 @@ pub fn prepare_request(
     strip_hop_by_hop(headers);
 
     // A request-target authority overrides Host (RFC 9112 §3.2.2).
-    let host = authority
-        .and_then(|a| {
-            let host = a.as_str().rsplit('@').next()?;
-            HeaderValue::from_str(host).ok()
-        })
-        .or_else(|| headers.get(HOST).cloned());
-    match (protocol, &host) {
-        // The upstream sees the name the client asked for, so virtual hosting keeps working.
-        (Protocol::Http1, Some(host)) => {
-            headers.insert(HOST, host.clone());
+    let host = match authority {
+        Some(authority) => {
+            let host = authority.as_str().rsplit('@').next();
+            let host = host.and_then(|host| HeaderValue::from_str(host).ok());
+            if let Some(host) = &host {
+                headers.insert(HOST, host.clone());
+            }
+            host
         }
-        // HTTP/1.0 client without Host: the client library fills in the upstream's address.
-        (Protocol::Http1, None) => {}
+        None => headers.get(HOST).cloned(),
+    };
+    match protocol {
+        // The upstream sees the name the client asked for, so virtual hosting keeps working. If
+        // there is none (HTTP/1.0), `crate::client` fills in the upstream's address.
+        Protocol::Http1 => {}
         // HTTP/2 sends `:authority`, taken from the upstream address. A different Host next to
         // it would be malformed; the original name survives in X-Forwarded-Host.
-        (Protocol::Http2, _) => {
+        Protocol::Http2 => {
             headers.remove(HOST);
             // The one TE value HTTP/2 permits, and gRPC servers insist on it.
             if wants_trailers {
@@ -87,18 +107,20 @@ pub fn prepare_request(
 
     // Append to X-Forwarded-For: the rightmost entry is then always the one ballast vouches for.
     // The other two hold a single value, so a client-supplied one is replaced.
-    let mut chain = String::new();
+    let mut chain = Vec::new();
     for value in headers.get_all(X_FORWARDED_FOR) {
-        if let Ok(value) = value.to_str() {
-            chain.push_str(value);
-            chain.push_str(", ");
+        if value.to_str().is_ok() {
+            chain.extend_from_slice(value.as_bytes());
+            chain.extend_from_slice(b", ");
         }
     }
-    // Writing to a String cannot fail.
-    let _ = write!(chain, "{}", client.to_canonical());
-    if let Ok(value) = HeaderValue::from_str(&chain) {
-        headers.insert(X_FORWARDED_FOR, value);
-    }
+    let chained = (!chain.is_empty()).then(|| {
+        chain.extend_from_slice(client.header.as_bytes());
+        HeaderValue::from_maybe_shared(Bytes::from(chain))
+    });
+    let own = || client.header.clone();
+    let value = chained.and_then(Result::ok).unwrap_or_else(own);
+    headers.insert(X_FORWARDED_FOR, value);
     headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static("http"));
     match host {
         Some(host) => headers.insert(X_FORWARDED_HOST, host),
@@ -110,7 +132,9 @@ pub fn prepare_request(
 mod tests {
     use super::*;
 
-    const CLIENT: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 9));
+    fn client() -> ClientAddress {
+        IpAddr::from([10, 0, 0, 9]).into()
+    }
 
     fn map(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         pairs
@@ -135,7 +159,7 @@ mod tests {
     #[test]
     fn client_cannot_strip_forwarding_headers_via_connection() {
         let mut h = map(&[("host", "a"), ("connection", "x-forwarded-for, host")]);
-        prepare_request(&mut h, None, CLIENT, Protocol::Http1);
+        prepare_request(&mut h, None, &client(), Protocol::Http1);
         assert_eq!(h["x-forwarded-for"], "10.0.0.9");
     }
 
@@ -147,7 +171,7 @@ mod tests {
             ("x-forwarded-proto", "https"),
             ("x-forwarded-host", "spoofed"),
         ]);
-        prepare_request(&mut h, None, CLIENT, Protocol::Http1);
+        prepare_request(&mut h, None, &client(), Protocol::Http1);
         assert_eq!(h["x-forwarded-for"], "1.1.1.1, 10.0.0.9");
         assert_eq!(h["x-forwarded-proto"], "http");
         assert_eq!(h["x-forwarded-host"], "shop.example");
@@ -158,7 +182,7 @@ mod tests {
     fn http2_upstreams_get_no_host_but_keep_te_trailers() {
         let mut h = map(&[("te", "gzip, trailers")]);
         let authority = Authority::from_static("shop.example");
-        prepare_request(&mut h, Some(&authority), CLIENT, Protocol::Http2);
+        prepare_request(&mut h, Some(&authority), &client(), Protocol::Http2);
         assert!(!h.contains_key(HOST));
         assert_eq!(h["te"], "trailers");
         assert_eq!(h["x-forwarded-host"], "shop.example");

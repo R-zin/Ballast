@@ -73,7 +73,7 @@ export function recordingChart({ plot, scrub, reading, replay, numbers, reducedM
   }
 
   function show() {
-    const [time, rates, circuits, errors] = RECORDING[scrub.value];
+    const [time, rates, circuits, retried, failed] = RECORDING[scrub.value];
     cursor.setAttribute('transform', `translate(${x(time - 0.25)} 0)`);
     dots.forEach((dot, lane) => {
       dot.setAttribute('cx', x(time - 0.25));
@@ -81,7 +81,7 @@ export function recordingChart({ plot, scrub, reading, replay, numbers, reducedM
     });
     const shut = NAMES.filter((_, lane) => circuits[lane] === 'o');
     const total = thousands(rates.reduce((a, b) => a + b));
-    const text = `${time.toFixed(1)} s: ${total} requests per second, ${errors} errors so far${shut.length ? `, ${shut.join(' and ')} shut off` : ''}`;
+    const text = `${time.toFixed(1)} s: ${total} requests per second, ${retried} tried again so far, ${failed} failed${shut.length ? `, ${shut.join(' and ')} shut off` : ''}`;
     reading.textContent = text;
     scrub.setAttribute('aria-valuetext', text);
   }
@@ -101,17 +101,17 @@ export function recordingChart({ plot, scrub, reading, replay, numbers, reducedM
 
   const table = document.createElement('table');
   const head = table.createTHead().insertRow();
-  for (const title of ['Second', ...NAMES, 'Shut off', 'Errors so far']) {
+  for (const title of ['Second', ...NAMES, 'Shut off', 'Tried again so far', 'Failed so far']) {
     const cell = document.createElement('th');
     cell.scope = 'col';
     cell.textContent = title;
     head.append(cell);
   }
   const body = table.createTBody();
-  RECORDING.filter((_, i) => i % 2).forEach(([time, rates, circuits, errors]) => {
+  RECORDING.filter((_, i) => i % 2).forEach(([time, rates, circuits, retried, failed]) => {
     const row = body.insertRow();
     const shut = NAMES.filter((_, lane) => circuits[lane] === 'o').join(', ') || 'none';
-    for (const value of [time.toFixed(0), ...rates.map(thousands), shut, errors]) row.insertCell().textContent = value;
+    for (const value of [time.toFixed(0), ...rates.map(thousands), shut, retried, failed]) row.insertCell().textContent = value;
   });
   numbers.append(table);
 

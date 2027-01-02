@@ -26,6 +26,7 @@ use tokio::net::TcpSocket;
 use tokio::task::JoinSet;
 
 const MAX_BYTES: usize = 64 << 20;
+const SLOWDOWN: Duration = Duration::from_millis(100);
 
 /// Fake upstreams with switchable failures. The default ports match ballast.toml.
 #[derive(Debug, Parser)]
@@ -47,15 +48,18 @@ enum Mode {
     Error,
     /// Accepts requests and never answers. `/health` keeps passing here too.
     Hang,
+    /// Answers [`SLOWDOWN`] later than usual. `/health` stays fast.
+    Slow,
     /// Closes connections without an answer, health checks included, like a crashed process.
     Down,
 }
 
 impl Mode {
-    const ALL: [(&'static str, Self); 4] = [
+    const ALL: [(&'static str, Self); 5] = [
         ("ok", Self::Ok),
         ("error", Self::Error),
         ("hang", Self::Hang),
+        ("slow", Self::Slow),
         ("down", Self::Down),
     ];
 }
@@ -123,7 +127,7 @@ async fn respond(
                 upstream.mode.store(mode as u8, Ordering::Relaxed);
                 reply(200, format!("{} is now {name}\n", upstream.port))
             }
-            _ => reply(400, "POST /_mock/ok, error, hang or down\n"),
+            _ => reply(400, "POST /_mock/ok, error, hang, slow or down\n"),
         });
     }
     let index = usize::from(upstream.mode.load(Ordering::Relaxed));
@@ -137,6 +141,9 @@ async fn respond(
     match mode {
         Mode::Error => return Ok(reply(500, "broken\n")),
         Mode::Hang => std::future::pending().await,
+        Mode::Slow => tokio::time::sleep(upstream.latency + SLOWDOWN).await,
+        // Even an empty sleep costs a timer tick, which matters when measuring throughput.
+        Mode::Ok | Mode::Down if upstream.latency.is_zero() => {}
         Mode::Ok | Mode::Down => tokio::time::sleep(upstream.latency).await,
     }
     Ok(match path.strip_prefix("/bytes/") {

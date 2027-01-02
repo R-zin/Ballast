@@ -1,0 +1,26 @@
+http:
+  routers:
+    all: { rule: "PathPrefix(`/`)", entryPoints: [proxy], service: bench, middlewares: [retry] }
+  middlewares:
+    retry:
+      retry:
+        attempts: 3
+        initialInterval: 1ms
+        status: ["500-599"] # fault tests only
+        # Without a limit, memory grows to gigabytes and throughput drops to a tenth.
+        maxRequestBodyBytes: 65536 # fault tests only
+  services:
+    bench:
+      loadBalancer:
+        strategy: leasttime
+        serversTransport: bench
+        healthCheck: { path: /health, interval: 500ms, timeout: 400ms }
+        passiveHealthCheck: { maxFailedAttempts: 5, failureWindow: 2s }
+        servers:
+          - url: http://127.0.0.1:19001
+          - url: http://127.0.0.1:19002
+          - url: http://127.0.0.1:19003
+  serversTransports:
+    bench:
+      maxIdleConnsPerHost: 256
+      forwardingTimeouts: { dialTimeout: 500ms, responseHeaderTimeout: 500ms }
