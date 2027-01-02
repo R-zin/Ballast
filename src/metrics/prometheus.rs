@@ -48,6 +48,12 @@ pub fn render(state: &AppState) -> String {
         );
     }
     out.single(
+        "ballast_retries_total",
+        "counter",
+        "Requests sent to another upstream because the one before had failed.",
+        metrics.retries.get(),
+    );
+    out.single(
         "ballast_requests_per_second",
         "gauge",
         "Finished requests per second over the last 10 seconds.",

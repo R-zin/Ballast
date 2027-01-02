@@ -4,6 +4,7 @@
 //! port. See `docs/ARCHITECTURE.md` for the concurrency model and memory bounds.
 
 pub mod balancer;
+pub mod client;
 pub mod config;
 pub mod dashboard;
 pub mod error;

@@ -2,45 +2,40 @@
 
 use std::convert::Infallible;
 use std::error::Error as _;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
-use hyper::http::uri::{Authority, PathAndQuery, Scheme};
-use hyper::{Method, Request, Response, Uri, Version};
+use hyper::http::request::Parts;
+use hyper::{Method, Request, Response, Version};
 use tracing::{debug, warn};
 
 use super::body::{Guards, TrackedBody};
 use super::exchange::Exchange;
-use super::headers;
-use crate::config::Protocol;
+use super::headers::{self, ClientAddress};
 use crate::error::ProxyError;
-use crate::state::AppState;
+use crate::state::{AppState, Target};
+use crate::sync::InFlightGuard;
 
 /// Serves one request. Infallible: every failure becomes a response, so an upstream problem
 /// never tears down a client connection that other HTTP/2 streams are using.
 pub async fn handle(
-    state: Arc<AppState>,
-    client: SocketAddr,
+    state: &AppState,
+    client: &ClientAddress,
     request: Request<Incoming>,
 ) -> Result<Response<TrackedBody>, Infallible> {
     let pending = state.metrics.begin();
     let method = request.method().clone();
-    let path = request.uri().path().to_owned();
-    let response = match forward(&state, client, request).await {
+    let uri = request.uri().clone();
+    let response = match forward(state, client, request).await {
         Ok(response) => response,
         Err(error) => {
-            let status = error.status();
+            let (status, path) = (error.status(), uri.path());
             state.metrics.error(error.reason());
-            match &error {
-                ProxyError::Connect(_)
-                | ProxyError::Upstream(_)
-                | ProxyError::Timeout
-                | ProxyError::BadResponse => {
-                    warn!(%method, path, %status, %error, cause = error.source().map(root_cause), "upstream failure");
-                }
-                _ => debug!(%method, path, %status, %error, "request rejected"),
+            if error.is_upstream_failure() {
+                warn!(%method, path, %status, %error, cause = error.source().map(root_cause), "upstream failure");
+            } else {
+                debug!(%method, path, %status, %error, "request rejected");
             }
             error_response(&error)
         }
@@ -51,12 +46,12 @@ pub async fn handle(
 
 async fn forward(
     state: &AppState,
-    client: SocketAddr,
-    mut request: Request<Incoming>,
+    client: &ClientAddress,
+    request: Request<Incoming>,
 ) -> Result<Response<TrackedBody>, ProxyError> {
     // First, and before taking an admission slot: a client over its limit must not hold resources
     // that belong to everyone just to be told no.
-    state.check_rate(client.ip())?;
+    state.check_rate(client.ip)?;
     if request.method() == Method::CONNECT {
         return Err(ProxyError::Unsupported);
     }
@@ -66,37 +61,42 @@ async fn forward(
         .try_acquire_owned()
         .map_err(|_| ProxyError::Overloaded)?;
 
-    let target = state.select(request.uri().path())?;
-    let upstream = target.upstream;
-    // Counted from before the connect, so a server that is slow to accept already looks busy.
-    let in_flight = upstream.in_flight.enter();
-
-    let uri = upstream_uri(request.uri(), &upstream.address)?;
-    let original = std::mem::replace(request.uri_mut(), uri);
-    headers::prepare_request(
-        request.headers_mut(),
-        original.authority(),
-        client.ip(),
-        upstream.protocol,
-    );
-    *request.version_mut() = match upstream.protocol {
-        Protocol::Http1 => Version::HTTP_11,
-        Protocol::Http2 => Version::HTTP_2,
+    let (mut parts, body) = request.into_parts();
+    let mut body = Some(body).filter(|body| !body.is_end_stream());
+    // Repeating a request must be harmless, and possible: a body is streamed, not kept.
+    let repeatable = body.is_none() && parts.method.is_idempotent();
+    let mut tried = Vec::new();
+    let mut target = state.select(parts.uri.path(), &tried)?;
+    let (response, in_flight) = loop {
+        let retry = repeatable && tried.len() < target.max_retries as usize;
+        let spare = retry.then(|| parts.clone());
+        let upstream = Arc::clone(&target.upstream);
+        let (result, in_flight) = attempt(state, client, target, parts, body.take()).await;
+        let failed = match &result {
+            Ok(response) => response.status().is_server_error(),
+            Err(error) => error.is_upstream_failure(),
+        };
+        if failed && let Some(spare) = spare {
+            tried.push(upstream);
+            // Without another upstream to ask, this one's answer stands.
+            if let Ok(next) = state.select(spare.uri.path(), &tried) {
+                state.metrics.retries.increment();
+                let (method, path) = (&spare.method, spare.uri.path());
+                match &result {
+                    Ok(response) => {
+                        debug!(%method, path, status = %response.status(), "upstream error, retrying");
+                    }
+                    // As visible as one that reaches the client: retries must not hide a broken server.
+                    Err(error) => {
+                        warn!(%method, path, %error, cause = error.source().map(root_cause), "upstream failure, retrying");
+                    }
+                }
+                (parts, target) = (spare, next);
+                continue;
+            }
+        }
+        break (result?, in_flight);
     };
-
-    let (parts, body) = request.into_parts();
-    let (exchange, body) = Exchange::begin(
-        &state.metrics,
-        Arc::clone(&upstream),
-        target.admitted,
-        body,
-        target.response_timeout,
-    );
-    let request = Request::from_parts(parts, body);
-    // On timeout the request future is dropped, which cancels the upstream exchange.
-    let result =
-        tokio::time::timeout(target.response_timeout, upstream.client().request(request)).await;
-    let response = exchange.settle(result)?;
 
     let (mut parts, body) = response.into_parts();
     headers::strip_hop_by_hop(&mut parts.headers);
@@ -112,18 +112,35 @@ async fn forward(
     ))
 }
 
-/// Points a request URI at the upstream, leaving path and query byte-for-byte unchanged.
-fn upstream_uri(original: &Uri, address: &Authority) -> Result<Uri, ProxyError> {
-    let mut parts = hyper::http::uri::Parts::default();
-    parts.scheme = Some(Scheme::HTTP);
-    parts.authority = Some(address.clone());
-    parts.path_and_query = Some(
-        original
-            .path_and_query()
-            .cloned()
-            .unwrap_or_else(|| PathAndQuery::from_static("/")),
+/// Sends the request to one upstream and reports how that went.
+async fn attempt(
+    state: &AppState,
+    client: &ClientAddress,
+    target: Target,
+    mut parts: Parts,
+    body: Option<Incoming>,
+) -> (Result<Response<Incoming>, ProxyError>, InFlightGuard) {
+    let upstream = target.upstream;
+    // Counted from before the connect, so a server that is slow to accept already looks busy.
+    let in_flight = upstream.in_flight.enter();
+    headers::prepare_request(
+        &mut parts.headers,
+        parts.uri.authority(),
+        client,
+        upstream.protocol,
     );
-    Uri::from_parts(parts).map_err(|_| ProxyError::Unsupported)
+    let (exchange, body) = Exchange::begin(
+        &state.metrics,
+        Arc::clone(&upstream),
+        target.admitted,
+        body,
+        target.response_timeout,
+    );
+    let request = Request::from_parts(parts, body);
+    // On timeout the request future is dropped, which cancels the upstream exchange.
+    let result =
+        tokio::time::timeout(target.response_timeout, upstream.client().request(request)).await;
+    (exchange.settle(result), in_flight)
 }
 
 fn error_response(error: &ProxyError) -> Response<TrackedBody> {
@@ -139,7 +156,7 @@ fn error_response(error: &ProxyError) -> Response<TrackedBody> {
     response
 }
 
-/// hyper-util reports "client error (Connect)"; the useful part is at the end of the chain.
+/// "request failed" says little; the useful part is at the end of the chain.
 fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
     let mut cause = error;
     while let Some(next) = cause.source() {

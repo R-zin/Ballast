@@ -7,8 +7,8 @@ This is the design the code is built against, and the reasons behind it.
 ballast accepts HTTP/1.1 and cleartext HTTP/2 (prior knowledge, "h2c") on one port, picks an
 upstream adaptively, and streams the exchange through without buffering whole bodies.
 
-Deliberately out of scope: TLS termination, WebSocket/`CONNECT` upgrades, caching, and automatic
-retries of failed requests. Browsers only speak HTTP/2 over TLS, so they will use HTTP/1.1 here.
+Deliberately out of scope: TLS termination, WebSocket/`CONNECT` upgrades, and caching. Browsers only
+speak HTTP/2 over TLS, so they will use HTTP/1.1 here.
 
 ## 2. Repository layout
 
@@ -30,6 +30,7 @@ ballast/
 │   ├── error.rs                ProxyError -> status code, ConfigError
 │   ├── state.rs                Snapshot (routes + pools), rebuild on reload
 │   ├── upstream.rs             Upstream: address, client, live atomics
+│   ├── client.rs               connections to an upstream, and sending a request over one
 │   ├── sync.rs                 CachePadded, InFlightGuard, 32-bit ms clock
 │   ├── health.rs               probe tasks and their supervisor
 │   ├── proxy/
@@ -54,10 +55,11 @@ ballast/
 │   └── dashboard/
 │       ├── mod.rs              admin listener and routes
 │       └── index.html          embedded with include_str!
-├── tests/                      common/ (mock upstreams), proxy, shutdown, binary
-│                               balancing, resilience, metrics, and the examples in the guide
+├── tests/                      common/ (mock upstreams), proxy, shutdown, binary, balancing,
+│                               resilience, retries, metrics, and the examples in the guide
 ├── examples/mock_upstream.rs   fake upstreams with switchable failures
 ├── benches/                    k6 scripts, their config, and run.sh to run them
+│   └── compare/                the same load on other proxies, and run.py to run it
 ├── site/                       the launch page: static files, no build step
 └── .github/workflows/
     ├── ci.yml                  fmt, clippy, test, k6 regression gate
@@ -98,9 +100,11 @@ closed, and all three share one rotation helper, so a trait would add indirectio
    (f) forward         timeout(response_timeout, client.request(..))
                 │                                      ── connect ──► 502 ┐ counted as
                 │                                      ── timeout ──► 504 ┘ breaker failures
-   (g) record          breaker outcome, EWMA sample, status, latency histogram
+   (g) record          breaker outcome, EWMA sample, latency histogram
                 │
-   (h) stream body     TrackedBody { inner, guards }
+   (h) retry?          failed, repeatable, and another ── yes ──────► back to (d), without
+                │         upstream is left                            those already tried
+   (i) stream body     TrackedBody { inner, guards }
                 │         chunk by chunk; upstream is read only as fast as client drains
                 ▼
    end of body, error, or client disconnect ─► guards drop ─► counters released once
@@ -143,7 +147,7 @@ Two details carry most of the correctness:
                                               ├─ ewma:      CachePadded<AtomicU64>   packed
                                               ├─ breaker:   AtomicU64                packed
                                               ├─ healthy:   AtomicBool   <- its probe task only
-                                              └─ client:    hyper-util pooled Client
+                                              └─ client:    Mutex<Vec<idle connection>>
 
  shutdown:  watch::Sender<bool> ──► accept loop, reload, probes, sweeper
             after the drain          ──► sampler, admin listener
@@ -170,9 +174,8 @@ shards lets each enforce its own cap in the critical section it already holds, a
 dependency. The section is a hash lookup plus arithmetic and never crosses an `.await`, so a
 `std` mutex is right. 64 shards keep collisions rare at realistic core counts.
 
-**Not everything is lock-free.** The hyper-util connection pool guards its idle list with a
-`Mutex`. Each upstream gets its own `Client`, so that lock is contended only by requests to the same
-upstream. At 5,000 requests per second it took 0.2% of ballast's CPU time, so it stays.
+**Not everything is lock-free.** Each upstream's idle connections are a `Vec` behind a `Mutex`. It is
+held for one push or pop, and contended only by requests to the same upstream.
 
 ### Memory ordering
 
@@ -223,6 +226,43 @@ the request body as it streams through and knows whose turn it is:
 | Deadline passed otherwise | 504 | failure |
 | Connection failed or broke | 502 | failure |
 | Upstream answered 5xx | that response | failure |
+
+### Retries
+
+A request whose upstream failed, as defined in the table above, goes to another one.
+
+- **Only if repeating it is harmless and possible:** the method is idempotent (RFC 9110 §9.2.2), and
+  there is no body. Bodies are streamed, so there is nothing left to send a second time.
+- **Never to the same upstream twice,** and at most `max_retries` times. Without another one that
+  accepts traffic, the client gets the failure that there was.
+- **Each try has the whole response timeout.** A client may therefore wait for
+  `(max_retries + 1) × response_timeout_ms`.
+- **Each try is judged like any other request.** Retries hide failures from clients, not from the
+  breaker, the latency average, the metrics or the log.
+- **No storm.** In the worst case, when everything fails, the load on the upstreams is multiplied by
+  `max_retries + 1`. That lasts until the circuits open, which more failures only bring forward.
+- **A retry does not advance the rotation.** It would otherwise take the good upstream's turn, and
+  with two upstreams the failing one would be first in line for every request.
+
+### Connections to upstreams
+
+A pooling client normally gives every connection a task. A request is handed to that task, and the
+response is handed back: two wake-ups, and two trips through the scheduler. Most requests gain nothing
+from that, because a small exchange is one write and one read. Doing without, along with a few smaller
+savings, cut ballast's CPU time per request by a third.
+
+`client.rs` therefore drives an HTTP/1.1 connection from the task that serves the client:
+
+- **The response has arrived completely with its headers:** the connection goes straight back to the
+  idle list. Small responses with a `Content-Length` nearly always take this path.
+- **Anything is still on its way, in either direction:** the connection gets a task after all, and
+  returns to the list when the exchange is over. Without one, a client that does not read its
+  response would also block its own upload.
+- **An idle connection is not watched.** If the upstream has closed it, the next request finds out
+  before anything has been written, and hyper gives the request back for the next connection. A sweep
+  every 5 s closes those, and the ones unused for 50 s.
+
+HTTP/2 upstreams use hyper-util's client. All requests share one connection, which needs its own task.
 
 ### Health checks
 
@@ -298,6 +338,7 @@ Everything that can grow with traffic has a cap and a defined behaviour at the c
 | Request headers | same buffer (h1), 16 KiB list (h2) | connection or stream rejected |
 | Rate-limit entries | `max_tracked_clients` | shared overflow bucket (below) |
 | Idle upstream connections | `max_idle_connections` per upstream | closed |
+| Retries | `max_retries` per request | the client gets the last failure |
 | Admin connections | 256 | wait in kernel backlog |
 | Dashboard history | 120 points | oldest dropped |
 | Percentile windows | 11 histogram copies, 40 KB per upstream | oldest dropped |
@@ -359,6 +400,9 @@ A throwaway spike against hyper 1.13.1 and hyper-util 0.1.23 confirmed:
 | ... and released when the client disconnects | in-flight returned to 0 |
 | Graceful drain lets an in-flight h2c request finish | 200, complete body |
 
+`client.rs` depends on one more, which its tests check: hyper returns a request that it has not begun
+to write when the connection turns out to be closed.
+
 ## 10. Known limitations
 
 - An idle HTTP/2 client that answers keep-alive pings keeps its connection slot indefinitely.
@@ -372,7 +416,9 @@ A throwaway spike against hyper 1.13.1 and hyper-util 0.1.23 confirmed:
   that fails quickly while its health check passes; fast failures even keep its in-flight count low.
 - The breaker cannot tell a broken server from a request that breaks a server. If some request
   reliably gets a 5xx, a client that keeps sending it can open the circuits of the whole pool when
-  there is little other traffic. Give such endpoints a pool of their own.
+  there is little other traffic. Retries speed this up, as each of these requests fails on two
+  upstreams. Give such endpoints a pool of their own, with `max_retries = 0`.
+- Requests with a body are not retried, not even if the connection was refused and nothing was sent.
 - A DNS name counts as one upstream, however many addresses it resolves to.
 - HTTP/2 upstreams receive the upstream address as `:authority`; the original host is in
   `X-Forwarded-Host`. HTTP/1.1 upstreams receive the original `Host`.

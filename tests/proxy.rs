@@ -120,7 +120,7 @@ async fn refused_connections_give_502_and_slow_upstreams_504() {
     let proxy = Proxy::start(&config(SERVER, pool, &[mock.addr])).await;
     assert_eq!(get(&h1_client(), &proxy.url("/sleep/5000")).await.0, 504);
     // The slot and the count are released, not leaked, on the timeout path.
-    let upstream = proxy.state.select("/").unwrap().upstream;
+    let upstream = proxy.state.select("/", &[]).unwrap().upstream;
     assert_eq!(upstream.in_flight.get(), 0);
 }
 
@@ -129,7 +129,7 @@ async fn excess_requests_are_shed_and_slots_follow_the_body() {
     let mock = Mock::start("a").await;
     let top = format!("{SERVER}[limits]\nmax_in_flight_requests = 1");
     let proxy = Proxy::start(&config(&top, "", &[mock.addr])).await;
-    let upstream = proxy.state.select("/").unwrap().upstream;
+    let upstream = proxy.state.select("/", &[]).unwrap().upstream;
 
     // Read only the start of a large response: headers are done, the body is not.
     let mut stalled = TcpStream::connect(proxy.addr).await.unwrap();

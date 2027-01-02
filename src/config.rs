@@ -148,6 +148,9 @@ pub struct PoolConfig {
         default = "default_response_timeout"
     )]
     pub response_timeout: Duration,
+    /// How many other upstreams a failed request may be retried on.
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
     /// Idle connections kept per upstream.
     #[serde(default = "default_max_idle_connections")]
     pub max_idle_connections: usize,
@@ -267,6 +270,10 @@ fn default_connect_timeout() -> Duration {
 fn default_response_timeout() -> Duration {
     Duration::from_secs(5)
 }
+fn default_max_retries() -> u32 {
+    1
+}
+
 fn default_max_idle_connections() -> usize {
     128
 }

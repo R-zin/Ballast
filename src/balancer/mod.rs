@@ -49,12 +49,26 @@ impl Balancer {
         }
     }
 
-    /// Chooses among the upstreams that accept traffic, or `None` if there is none. `now` is [`crate::sync::millis`].
+    /// Chooses among the upstreams that accept traffic and have not been `tried`, or `None` if
+    /// there is none. `now` is [`crate::sync::millis`].
     ///
     /// Allocation-free: pools are small, so scanning twice beats collecting a `Vec`.
-    pub fn pick<'a>(&self, upstreams: &'a [Arc<Upstream>], now: u32) -> Option<&'a Arc<Upstream>> {
-        let ticket = self.cursor.fetch_add(1, Ordering::Relaxed);
-        let healthy = upstreams.iter().filter(|u| u.accepts_traffic());
+    pub fn pick<'a>(
+        &self,
+        upstreams: &'a [Arc<Upstream>],
+        tried: &[Arc<Upstream>],
+        now: u32,
+    ) -> Option<&'a Arc<Upstream>> {
+        // A retry leaves the rotation alone. With two upstreams it would otherwise use up the good
+        // one's turn every time, and the failing one would get the first try of every request.
+        let ticket = if tried.is_empty() {
+            self.cursor.fetch_add(1, Ordering::Relaxed)
+        } else {
+            self.cursor.load(Ordering::Relaxed)
+        };
+        // By address: a reload since the first try has replaced the `Arc`s.
+        let fresh = |u: &Upstream| !tried.iter().any(|t| t.address == u.address);
+        let healthy = upstreams.iter().filter(|u| u.accepts_traffic() && fresh(u));
         match self.kind {
             BalancerKind::RoundRobin => nth_wrapping(healthy, ticket),
             BalancerKind::LeastConnections => {
@@ -129,7 +143,7 @@ mod tests {
     fn picks(balancer: &Balancer, upstreams: &[Arc<Upstream>], n: usize) -> String {
         (0..n)
             .map(|_| {
-                let picked = balancer.pick(upstreams, 0).unwrap();
+                let picked = balancer.pick(upstreams, &[], 0).unwrap();
                 picked.address.host()[1..].to_owned()
             })
             .collect()
@@ -170,8 +184,8 @@ mod tests {
             BalancerKind::LeastConnections,
             BalancerKind::Ewma,
         ] {
-            assert!(Balancer::new(kind).pick(&ups, 0).is_none());
-            assert!(Balancer::new(kind).pick(&[], 0).is_none());
+            assert!(Balancer::new(kind).pick(&ups, &[], 0).is_none());
+            assert!(Balancer::new(kind).pick(&[], &[], 0).is_none());
         }
     }
 

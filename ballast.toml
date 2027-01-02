@@ -46,6 +46,7 @@ ewma_decay_ms = 10_000            # time constant: smaller reacts faster but is 
 protocol = "http1"                # to upstreams: http1 | http2 (cleartext, prior knowledge)
 connect_timeout_ms = 1_000
 response_timeout_ms = 5_000       # until response headers; routes may override
+max_retries = 1                   # on other upstreams; only harmless requests without a body
 max_idle_connections = 128        # per upstream
 upstreams = ["127.0.0.1:9001", "127.0.0.1:9002", "127.0.0.1:9003"]
 

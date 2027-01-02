@@ -91,6 +91,7 @@ morning; the second cannot.
 |:--|:--|:--|
 | `ballast_requests_total` | counter | Finished requests by `status`: `2xx`, `3xx`, `4xx`, `5xx`, `other`, or `aborted` if the client left before the response. |
 | `ballast_proxy_errors_total` | counter | Responses that ballast wrote itself, by [`reason`](troubleshooting.md#what-each-error-means). |
+| `ballast_retries_total` | counter | Requests sent to another upstream because the one before had failed. |
 | `ballast_requests_in_flight` | gauge | Requests in progress. |
 | `ballast_active_connections` | gauge | Open client connections. |
 | `ballast_connections_total` | counter | Client connections accepted. |
@@ -106,7 +107,7 @@ These have the labels `pool` and `upstream`:
 | `ballast_upstream_healthy` | gauge | 0 while health checks fail, otherwise 1. |
 | `ballast_upstream_circuit_state` | gauge | 1 for the current `state`, which is `closed`, `open` or `half_open`, and 0 for the others. |
 | `ballast_upstream_circuit_opened_total` | counter | How often the circuit opened. |
-| `ballast_upstream_failures_total` | counter | Requests that ended in a 5xx, a timeout or a broken connection. |
+| `ballast_upstream_failures_total` | counter | Requests that ended in a 5xx, a timeout or a broken connection, including those that were then retried elsewhere. |
 | `ballast_upstream_requests_in_flight` | gauge | Requests in progress at this upstream. |
 | `ballast_upstream_request_duration_seconds` | histogram | Like the total above, for this upstream. |
 

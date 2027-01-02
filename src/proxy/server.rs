@@ -15,12 +15,14 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::handler::handle;
+use super::headers::ClientAddress;
 use crate::config::Config;
 use crate::dashboard;
 use crate::health;
 use crate::middleware::rate_limit;
 use crate::shutdown_requested;
 use crate::state::AppState;
+use crate::upstream;
 
 /// Detects HTTP/2 peers that vanished without closing. An idle HTTP/1.1 connection is covered by
 /// `header_read_timeout` instead.
@@ -106,6 +108,10 @@ impl Server {
         let mut background = JoinSet::new();
         background.spawn(health::supervise(Arc::clone(&state), shutdown.clone()));
         background.spawn(rate_limit::sweep_forever(
+            Arc::clone(&state),
+            shutdown.clone(),
+        ));
+        background.spawn(upstream::sweep_forever(
             Arc::clone(&state),
             shutdown.clone(),
         ));
@@ -227,7 +233,11 @@ fn serve(
 ) -> impl GracefulConnection<Error = Box<dyn std::error::Error + Send + Sync>> + Send + 'static {
     // Small responses must not wait for Nagle's algorithm. Failure only costs latency.
     let _ = stream.set_nodelay(true);
-    let service = service_fn(move |request| handle(Arc::clone(&state), client, request));
+    let context = Arc::new((state, ClientAddress::from(client.ip())));
+    let service = service_fn(move |request| {
+        let context = Arc::clone(&context);
+        async move { handle(&context.0, &context.1, request).await }
+    });
     http.serve_connection(TokioIo::new(stream), service)
         .into_owned()
 }

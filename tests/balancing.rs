@@ -164,7 +164,7 @@ async fn ewma_notices_slowness_even_if_every_client_gives_up() {
     let pool = "balancer = \"ewma\"\newma_decay_ms = 100";
     let proxy = Proxy::start(&config(SERVER, pool, &[a.addr])).await;
     send(&proxy, 1).await;
-    let upstream = proxy.state.select("/").unwrap().upstream;
+    let upstream = proxy.state.select("/", &[]).unwrap().upstream;
     assert!(upstream.latency(millis()).unwrap() < 50_000.0);
 
     a.set_delay(60_000);
@@ -190,7 +190,7 @@ async fn slow_and_aborted_uploads_are_not_held_against_the_upstream() {
             format!("protocol = \"{protocol}\"\nresponse_timeout_ms = 300\newma_decay_ms = 100");
         let proxy = Proxy::start(&config(SERVER, &pool, &[a.addr])).await;
         send(&proxy, 1).await;
-        let upstream = proxy.state.select("/").unwrap().upstream;
+        let upstream = proxy.state.select("/", &[]).unwrap().upstream;
         let good = |what: &str| {
             let latency = upstream.latency(millis()).unwrap();
             assert!(latency < 50_000.0, "{protocol} {what}: {latency} us");
@@ -251,6 +251,6 @@ async fn an_upstream_that_hangs_after_an_upload_is_penalised() {
     let mut response = [0; 512];
     let n = client.read(&mut response).await.unwrap();
     assert!(response[..n].starts_with(b"HTTP/1.1 504"));
-    let upstream = proxy.state.select("/").unwrap().upstream;
+    let upstream = proxy.state.select("/", &[]).unwrap().upstream;
     assert!(upstream.latency(millis()).unwrap() > 30_000.0);
 }

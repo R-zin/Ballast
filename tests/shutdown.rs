@@ -68,5 +68,5 @@ async fn drain_timeout_cuts_off_stragglers() {
     assert!(elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2));
     assert!(request.await.unwrap().is_err());
     // Aborting still runs every Drop.
-    assert_eq!(state.select("/").unwrap().upstream.in_flight.get(), 0);
+    assert_eq!(state.select("/", &[]).unwrap().upstream.in_flight.get(), 0);
 }

@@ -100,6 +100,8 @@ pub struct Metrics {
     pub connections: Arc<InFlight>,
     /// Client connections accepted so far.
     pub accepted: Counter,
+    /// Requests sent to another upstream because the one before had failed.
+    pub retries: Counter,
     /// Every upstream's latencies together. Kept separately rather than added up on demand, so
     /// that the total does not drop when a reload removes an upstream.
     pub latency: Histogram,
@@ -113,6 +115,7 @@ impl Default for Metrics {
             started: Instant::now(),
             connections: Arc::default(),
             accepted: Counter::default(),
+            retries: Counter::default(),
             latency: Histogram::default(),
             requests: array::from_fn(|_| Counter::default()),
             errors: array::from_fn(|_| Counter::default()),

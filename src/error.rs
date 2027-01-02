@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use hyper::StatusCode;
 
+use crate::client::ClientError;
+
 /// Why a configuration was rejected.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -57,13 +59,13 @@ pub enum ProxyError {
     },
     /// The connection to the upstream could not be established.
     #[error("cannot connect to upstream")]
-    Connect(#[source] hyper_util::client::legacy::Error),
+    Connect(#[source] ClientError),
     /// The upstream did not produce response headers in time.
     #[error("upstream timed out")]
     Timeout,
     /// The upstream connection failed after it was established.
     #[error("upstream request failed")]
-    Upstream(#[source] hyper_util::client::legacy::Error),
+    Upstream(#[source] ClientError),
     /// The upstream switched protocols although ballast never forwards an upgrade.
     #[error("invalid upstream response")]
     BadResponse,
@@ -121,6 +123,14 @@ impl Reason {
 }
 
 impl ProxyError {
+    /// Whether an upstream is to blame, as opposed to the client or ballast's own limits.
+    pub fn is_upstream_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Connect(_) | Self::Upstream(_) | Self::Timeout | Self::BadResponse
+        )
+    }
+
     /// What to count it as.
     pub fn reason(&self) -> Reason {
         match self {
